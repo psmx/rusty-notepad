@@ -1,0 +1,22 @@
+﻿[package]
+name = "proto_render"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "viewer"
+path = "../../benchmarks/proto_editor/src/viewer.rs"
+
+[dependencies]
+proto_editor = { path = "../../benchmarks/proto_editor" }
+windows = { version = "=0.62.2", features = [
+ "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
+ "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common",
+ "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging",
+ "Win32_System_LibraryLoader", "Win32_System_ProcessStatus",
+ "Win32_System_Threading"
+] }
+windows-numerics = "=0.3.1"

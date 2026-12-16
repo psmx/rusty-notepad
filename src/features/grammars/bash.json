@@ -1,0 +1,1 @@
+{"id":"bash","extensions":["sh","bash"],"interpreters":["bash","sh"],"keywords":["if","then","else","elif","fi","while","for","in","case","esac","until","do","done","break","continue","function","return","local","declare","export","exit","echo","printf","read","set","unset"],"comment":"#"}

@@ -1,0 +1,25 @@
+[package]
+name = "notepad-features"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+notepad-contracts = { workspace = true }
+serde_json.workspace = true
+memchr = "=2.8.4"
+regex = "=1.13.2"
+regex-automata = "=0.4.19"
+regex-syntax = "=0.8.12"
+serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Globalization","Win32_System_Com"] }
+
+[dev-dependencies]
+encoding_rs = "=0.8.44"
+
+[[test]]
+name = "feature_contracts"
+path = "../../tests/features/feature_contracts.rs"

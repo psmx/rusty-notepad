@@ -1,0 +1,14 @@
+﻿{
+    "time":  "2026-12-16T17:41:12.3124860+03:00",
+    "version":  "11.2609.11.0",
+    "power":  "Power Scheme GUID: 6a93ec26-284d-4943-9fc4-c9616def55c6  (Revision - Ultra Performance)",
+    "launcher":  "Alias",
+    "status":  "blocked",
+    "pid":  null,
+    "observed":  [
+
+                 ],
+    "polls":  75,
+    "elapsed_ms":  12092.0735,
+    "reason":  "no visible window matching the unique test filename"
+}

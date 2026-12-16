@@ -1,0 +1,9 @@
+﻿{
+    "time":  "2026-12-16T17:35:58.9205141+03:00",
+    "version":  "11.2609.11.0",
+    "power":  "Power Scheme GUID: 6a93ec26-284d-4943-9fc4-c9616def55c6  (Revision - Ultra Performance)",
+    "status":  "blocked",
+    "pid":  16016,
+    "elapsed_ms":  3100.1644,
+    "reason":  "launcher exited 0 without owned window"
+}

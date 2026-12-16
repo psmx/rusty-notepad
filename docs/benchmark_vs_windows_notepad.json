@@ -1,0 +1,48 @@
+﻿{
+    "timestamp_utc":  "2026-12-16T16:47:13.1426445Z",
+    "hardware":  {
+                     "os":  "Microsoft Windows 11 Pro (10.0.26200)",
+                     "cpu":  "Intel(R) Core(TM) i5-8365U CPU @ 1.60GHz",
+                     "ram_gb":  15.82
+                 },
+    "windows_notepad_version":  "11.2609.11.0",
+    "disk_footprint":  {
+                           "rusty_exe_bytes":  4187700,
+                           "rusty_exe_mb":  3.99,
+                           "windows_exe_bytes":  3212128,
+                           "windows_msix_files":  258,
+                           "windows_msix_bytes":  18462934,
+                           "windows_msix_mb":  17.61
+                       },
+    "blank_startup":  {
+                          "runs":  8,
+                          "rusty_median_ms":  31.34,
+                          "rusty_p95_ms":  39.74,
+                          "rusty_ws_mb":  37.32,
+                          "rusty_pm_mb":  15.34,
+                          "rusty_procs":  1,
+                          "windows_median_ms":  193.58,
+                          "windows_p95_ms":  212.71,
+                          "windows_ws_mb":  119.07,
+                          "windows_pm_mb":  44.93,
+                          "windows_procs":  2
+                      },
+    "open_10mib":  {
+                       "runs":  5,
+                       "rusty_median_ms":  93.02,
+                       "rusty_ws_mb":  49.5,
+                       "rusty_pm_mb":  27.27,
+                       "windows_median_ms":  3624.32,
+                       "windows_ws_mb":  172.59,
+                       "windows_pm_mb":  96.95
+                   },
+    "open_50mib":  {
+                       "runs":  3,
+                       "rusty_median_ms":  735.55,
+                       "rusty_ws_mb":  120.38,
+                       "rusty_pm_mb":  99.36,
+                       "windows_median_ms":  17939.82,
+                       "windows_ws_mb":  371.91,
+                       "windows_pm_mb":  299.66
+                   }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "notepad-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "RustyNotepad"
+path = "src/main.rs"
+
+[dependencies]
+notepad-contracts = { workspace = true }
+notepad-core = { workspace = true }
+notepad-features = { workspace = true }
+notepad-ui = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,8 @@
+/target/
+**/target/
+/release/staging/
+/release/v*/
+*.pdb
+*.tmp
+ai_handoff.md
+TASKS.md

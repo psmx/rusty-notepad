@@ -1,0 +1,7 @@
+﻿area,command,version,locale,input,precondition,label,alt_path,shortcut,enabled,action,observed,focus_after,focus_cancel,result,blocker,evidence
+"T01","New-tab","11.2609.11.0","unknown","keyboard","isolated fixture","","","Ctrl+T","","launch","exit 0","","","blocked","No PID-owned window","design/reference-probe.json"
+"F01","New","11.2609.11.0","unknown","keyboard","isolated fixture","","","Ctrl+N","","launch","exit 0","","","blocked","No PID-owned window","design/reference-probe.json"
+"M01","Bold","11.2609.11.0","unknown","keyboard","isolated fixture","","","Ctrl+B","","launch","exit 0","","","blocked","No PID-owned window","design/reference-probe.json"
+"V02","Count-CRLF-and-emoji","11.2609.11.0","unknown","keyboard","isolated fixture","","","","","launch","exit 0","","","blocked","No PID-owned window","design/reference-probe.json"
+"E01","Delete-Arabic-mark","11.2609.11.0","unknown","keyboard","isolated fixture","","","Backspace","","launch","exit 0","","","blocked","No PID-owned window","design/reference-probe.json"
+"E01","Delete-emoji-ZWJ","11.2609.11.0","unknown","keyboard","isolated fixture","","","Backspace","","launch","exit 0","","","blocked","No PID-owned window","design/reference-probe.json"

@@ -1,0 +1,11 @@
+﻿{
+    "version":  "11.2609.11.0",
+    "utc":  "2026-12-16T14:40:24.2859531Z",
+    "polls":  40,
+    "window":  false,
+    "status":  "blocked",
+    "reason":  "No window matching unique synthetic filename",
+    "pids":  [
+
+             ]
+}

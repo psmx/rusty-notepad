@@ -1,0 +1,10 @@
+﻿{
+    "version":  "11.2609.11.0",
+    "pid":  10432,
+    "utc":  "2026-12-16T14:39:41.7765455Z",
+    "polls":  12,
+    "exitCode":  0,
+    "window":  false,
+    "status":  "blocked",
+    "reason":  "No PID-owned window"
+}

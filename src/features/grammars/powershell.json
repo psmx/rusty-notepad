@@ -1,0 +1,1 @@
+{"id":"powershell","extensions":["ps1","psm1","psd1"],"interpreters":["pwsh","powershell"],"keywords":["function","param","begin","end","process","if","else","elseif","switch","foreach","in","do","for","while","try","catch","throw","return","break","continue","class","filter","write-output","write-host","get-item","set-item"],"comment":"#","block":["<#","#>"],"insensitive":true}

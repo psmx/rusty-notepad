@@ -1,0 +1,188 @@
+[
+  {
+    "id": "json",
+    "name": "JSON",
+    "extensions": [
+      "json",
+      "ipynb"
+    ],
+    "interpreters": [],
+    "sample": "{\"key\":\"قيمة\"}"
+  },
+  {
+    "id": "html",
+    "name": "HTML",
+    "extensions": [
+      "html",
+      "htm"
+    ],
+    "interpreters": [],
+    "sample": "<p dir=\"rtl\">نص</p>"
+  },
+  {
+    "id": "css",
+    "name": "CSS",
+    "extensions": [
+      "css"
+    ],
+    "interpreters": [],
+    "sample": "p { color: red; }"
+  },
+  {
+    "id": "javascript",
+    "name": "JavaScript",
+    "extensions": [
+      "js",
+      "mjs",
+      "cjs"
+    ],
+    "interpreters": [
+      "node",
+      "nodejs"
+    ],
+    "sample": "const title = \"عربي\";"
+  },
+  {
+    "id": "typescript",
+    "name": "TypeScript",
+    "extensions": [
+      "ts",
+      "mts",
+      "cts"
+    ],
+    "interpreters": [],
+    "sample": "const n: number = 1;"
+  },
+  {
+    "id": "python",
+    "name": "Python",
+    "extensions": [
+      "py",
+      "pyw",
+      "pyi"
+    ],
+    "interpreters": [
+      "python",
+      "python3"
+    ],
+    "sample": "print(\"مرحبا\")"
+  },
+  {
+    "id": "c",
+    "name": "C",
+    "extensions": [
+      "c"
+    ],
+    "interpreters": [],
+    "sample": "int main(void) { return 0; }"
+  },
+  {
+    "id": "cpp",
+    "name": "C++",
+    "extensions": [
+      "cpp",
+      "cxx",
+      "cc",
+      "hpp",
+      "hxx",
+      "hh"
+    ],
+    "interpreters": [],
+    "sample": "constexpr auto x = 3;"
+  },
+  {
+    "id": "csharp",
+    "name": "C#",
+    "extensions": [
+      "cs",
+      "csx"
+    ],
+    "interpreters": [],
+    "sample": "string s = \"نص\";"
+  },
+  {
+    "id": "rust",
+    "name": "Rust",
+    "extensions": [
+      "rs"
+    ],
+    "interpreters": [],
+    "sample": "fn main() {}"
+  },
+  {
+    "id": "java",
+    "name": "Java",
+    "extensions": [
+      "java"
+    ],
+    "interpreters": [],
+    "sample": "class Hello {}"
+  },
+  {
+    "id": "sql",
+    "name": "SQL",
+    "extensions": [
+      "sql"
+    ],
+    "interpreters": [],
+    "sample": "SELECT 'نص' AS value;"
+  },
+  {
+    "id": "powershell",
+    "name": "PowerShell",
+    "extensions": [
+      "ps1",
+      "psm1",
+      "psd1"
+    ],
+    "interpreters": [
+      "pwsh",
+      "powershell"
+    ],
+    "sample": "Write-Output \"مرحبا\""
+  },
+  {
+    "id": "bash",
+    "name": "Bash",
+    "extensions": [
+      "sh",
+      "bash"
+    ],
+    "interpreters": [
+      "bash",
+      "sh"
+    ],
+    "sample": "echo 'مرحبا'"
+  },
+  {
+    "id": "xml",
+    "name": "XML",
+    "extensions": [
+      "xml",
+      "xaml",
+      "svg"
+    ],
+    "interpreters": [],
+    "sample": "<x>عربي</x>"
+  },
+  {
+    "id": "yaml",
+    "name": "YAML",
+    "extensions": [
+      "yaml",
+      "yml"
+    ],
+    "interpreters": [],
+    "sample": "title: مرحبا"
+  },
+  {
+    "id": "markdown",
+    "name": "Markdown",
+    "extensions": [
+      "md",
+      "markdown"
+    ],
+    "interpreters": [],
+    "sample": "# عنوان"
+  }
+]

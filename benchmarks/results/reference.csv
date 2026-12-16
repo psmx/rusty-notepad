@@ -1,0 +1,11 @@
+metric,requested,status,reason,evidence
+cold_start,5,blocked,Requires separate boots in dedicated test environment,../README.md
+warm_start,20,blocked,No observable reference window,alias.json
+open_visible,10 per case,blocked,No observable reference window,alias.json
+full_load,10 per case,blocked,No observable reference window,alias.json
+save,10 per case,blocked,No observable reference window,alias.json
+find_all,10 per case,blocked,No observable reference window,alias.json
+scroll,10 per case,blocked,No observable reference window,alias.json
+key_to_paint,200 per typing case,blocked,No observable test editor or frame,alias.json
+private_memory,steady and peak,blocked,No persistent reference process,alias.json
+idle_cpu,5 seconds,blocked,No persistent reference process,alias.json
