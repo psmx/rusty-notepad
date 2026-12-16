@@ -35,8 +35,7 @@ fn run_app() -> Result<(), String> {
     let perf_path = args
         .perf_log
         .clone()
-        .or_else(|| std::env::var_os("RUSTY_PERF_LOG").map(PathBuf::from))
-        .or_else(|| std::env::var_os("NEON_PERF_LOG").map(PathBuf::from));
+        .or_else(|| std::env::var_os("RUSTY_PERF_LOG").map(PathBuf::from));
     let mut perf = PerfLogger::open(perf_path.as_deref());
     perf.record(PerfMilestone::ProcessStart, None, None, None);
 

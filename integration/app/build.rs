@@ -1,5 +1,5 @@
 //! Pure-Rust build script generating a crisp multi-resolution Windows 11 Fluent Notepad `.ico`
-//! and compiling a Win32 resource object (icon + DPI-aware manifest) into `NeonNotepad.exe`.
+//! and compiling a Win32 resource object (icon + DPI-aware manifest) into `RustyNotepad.exe`.
 use std::env;
 use std::fs;
 use std::path::PathBuf;

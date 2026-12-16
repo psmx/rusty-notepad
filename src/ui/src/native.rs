@@ -1943,7 +1943,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
             }
             HelpOpenAbout => {
                 self.modal = Some(ModalDialog::About {
-                    version: "v1.0.0".to_owned(),
+                    version: "v1.0.1".to_owned(),
                 });
             }
             ViewToggleWordWrap => self.app.settings.editor.word_wrap ^= true,
@@ -3279,7 +3279,7 @@ mod tests {
     fn checkpoints_shutdown() {
         use notepad_core::FileSessionStore;
         let dir = std::env::temp_dir()
-            .join("neon-notepad-test-profile")
+            .join("rusty-notepad-test-profile")
             .join(format!(
                 "close-{}-{}",
                 std::process::id(),
@@ -3501,7 +3501,7 @@ mod timing {
             }
         })
         .unwrap();
-        let dir = std::env::temp_dir().join("neon-notepad-test-profile");
+        let dir = std::env::temp_dir().join("rusty-notepad-test-profile");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("typing-ui.csv"), csv).unwrap();
     }

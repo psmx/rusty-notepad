@@ -14,7 +14,7 @@ fn app(language: &str) -> App {
 }
 fn dir() -> PathBuf {
     let d = std::env::temp_dir()
-        .join("neon-notepad-test-profile")
+        .join("rusty-notepad-test-profile")
         .join(format!(
             "ui-{}-{}",
             std::process::id(),

@@ -75,7 +75,7 @@ mod tests {
         noop.record(PerfMilestone::ProcessStart, None, None, None);
 
         let path =
-            std::env::temp_dir().join(format!("neon-perf-log-test-{}.jsonl", std::process::id()));
+            std::env::temp_dir().join(format!("rusty-perf-log-test-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
         {
             let mut log = PerfLogger::open(Some(&path));

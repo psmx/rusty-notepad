@@ -115,7 +115,7 @@ pub(crate) fn atomic(
     let (mut tmp, file) = loop {
         check(cancel)?;
         let name = parent.join(format!(
-            ".neon-{}-{}.tmp",
+            ".rusty-{}-{}.tmp",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

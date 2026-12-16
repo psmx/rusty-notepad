@@ -317,7 +317,7 @@ pub struct ProfilePaths {
 
 impl ProfilePaths {
     /// Priority: (1) explicit `--profile-dir`, (2) `portable.flag` beside exe -> `exe_dir/data`,
-    /// (3) `local_app_data/NeonNotepad`.
+    /// (3) `local_app_data/RustyNotepad`.
     pub fn resolve(cli_profile_dir: Option<&Path>, exe_dir: &Path, local_app_data: &Path) -> Self {
         if let Some(dir) = cli_profile_dir {
             return Self {

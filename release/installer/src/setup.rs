@@ -502,7 +502,7 @@ mod tests {
 
     #[test]
     fn silent_install_and_upgrade_preserve_user_files() {
-        let dir = std::env::temp_dir().join(format!("neon-setup-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rusty-setup-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = InstallOptions {
             silent: true,

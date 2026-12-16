@@ -1,4 +1,4 @@
-//! Command-line argument parsing for `NeonNotepad.exe` (`N-04` & `contracts/settings.md`).
+//! Command-line argument parsing for `RustyNotepad.exe` (`N-04` & `contracts/settings.md`).
 //! Preserves arbitrary `OsString` paths including Arabic characters, spaces, and `\\?\` prefixes.
 
 use std::ffi::OsString;
@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn parses_arabic_paths_with_spaces_and_flags() {
         let raw = [
-            "NeonNotepad.exe",
+            "RustyNotepad.exe",
             "--profile-dir",
             r"C:\Temp\ملف تعريف",
             "--lang=ar-SA",

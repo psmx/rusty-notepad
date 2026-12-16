@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Authoritative cross-module contracts (`N-01`, v0.2.0) for Neon Notepad.
+//! Authoritative cross-module contracts (`N-01`, v1.0.0) for Rusty Notepad.
 //!
 //! Zero internal workspace dependencies and zero Win32 UI dependencies.
 //! All modules (`notepad-core`, `notepad-features`, `notepad-ui`, `notepad-app`)

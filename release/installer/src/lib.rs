@@ -192,7 +192,7 @@ fn reg_set_dword(subkey: &str, name: &str, value: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Registers Neon Notepad in Windows "Open with" menu (HKCU) WITHOUT hijacking `.txt` default (`N-04`).
+/// Registers Rusty Notepad in Windows "Open with" menu (HKCU) WITHOUT hijacking `.txt` default (`N-04`).
 pub fn register_open_with(install_dir: &Path) -> Result<(), String> {
     let exe = install_dir.join(APP_EXE_NAME);
     let exe_str = exe.to_string_lossy();

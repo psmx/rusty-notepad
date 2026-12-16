@@ -10,7 +10,7 @@ impl Temp {
     fn new() -> Self {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "neon-a1-{}-{}-{}",
+            "rusty-a1-{}-{}-{}",
             std::process::id(),
             NUMBER.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()

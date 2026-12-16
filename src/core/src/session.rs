@@ -10,7 +10,7 @@ pub struct FileSessionStore {
 }
 fn draft_name(path: &Path) -> bool {
     let Some(s) = path.to_str() else { return false };
-    s.strip_prefix("neon-draft-")
+    s.strip_prefix("rusty-draft-")
         .and_then(|s| s.strip_suffix(".utf8"))
         .is_some_and(|s| {
             let mut fields = s.split('-');
@@ -49,7 +49,7 @@ impl FileSessionStore {
         Ok(())
     }
     fn manifest(&self) -> PathBuf {
-        self.dir.join("neon-session.json")
+        self.dir.join("rusty-session.json")
     }
     /// Returns only a relative token. Never resolve a draft outside this profile.
     pub fn save_draft(&self, snap: &CoreSnapshot) -> EditorResult<PathBuf> {
@@ -62,7 +62,7 @@ impl FileSessionStore {
             .unwrap_or_default()
             .as_nanos();
         let name = PathBuf::from(format!(
-            "neon-draft-{}-{time}-{}.utf8",
+            "rusty-draft-{}-{time}-{}.utf8",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -104,7 +104,7 @@ impl FileSessionStore {
         for entry in entries {
             let entry = entry.map_err(disk::io_error)?;
             let file = PathBuf::from(entry.file_name());
-            if draft_name(&file) || file == Path::new("neon-session.json") {
+            if draft_name(&file) || file == Path::new("rusty-session.json") {
                 fs::remove_file(entry.path()).map_err(disk::io_error)?
             }
         }

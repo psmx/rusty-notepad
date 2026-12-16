@@ -1,5 +1,8 @@
 # Changelog — Rusty Notepad
 
+## v1.0.1 (2026-12-16) — Rusty Notepad Clean Branding Release
+- Removed all remaining internal `Neon` / `NeonNotepad` identifiers from license files, temp/session paths, comments, environment variables, and release documentation.
+
 ## v1.0.0 (2026-12-16) — First Public Release (`Rusty Notepad`)
 - **Rebranded & shipped as Rusty Notepad v1.0.0** (`RustyNotepad.exe`, `RustyNotepadSetup-v1.0.0-win64.exe`, `RustyNotepad-v1.0.0-win64-portable.zip`, `RustyNotepad-v1.0.0-source.zip`).
 - **1-by-1 Windows 11 Fluent UI in 100% Pure Rust (`Win32` + `DWM` + `Direct2D` + `DirectWrite`):**
@@ -16,7 +19,7 @@
 ## v0.2.0 (2026-12-16) — واجهة Windows 11 Notepad مطابقة 1-by-1 بلغة Rust بالكامل
 - **إعادة بناء واجهة المستخدم بالكامل بلغة Rust الصرفة (`Direct2D` + `DirectWrite` + `DWM` + `Win32`)** دون أي عناصر Win95/Win32 تقليدية (`BUTTON`/`STATIC`/`EDIT`/`SetMenu`/`WS_VSCROLL`):
   - شريط عنوان مدمج مع تبويبات Windows 11 المستديرة (`TabView` مع منحنيات سفلية ناعمة، نقطة تعديل `•` تتحول لزر إغلاق `×` عند المرور، سحب لإعادة الترتيب، إغلاق بزر الفأرة الأوسط، زر `+`، وأزرار النافذة الأصلية `—` `□` `×`) وسمة DWM داكنة/فاتحة وزوايا دائرية (`DWMWCP_ROUND`).
-  - قوائم منبثقة مخصصة بأسلوب Windows 11 Fluent (`NeonNotepad.FluentMenu.v1`) بظل وزوايا DWM في الوضع الداكن والفاتح (`File`, `Edit`, `View`, قائمة سياق المحرر مع محارف التحكم Unicode الـ17، قائمة سياق التبويب، وقوائم اختيار نهاية السطر والترميز والتكبير من شريط الحالة).
+  - قوائم منبثقة مخصصة بأسلوب Windows 11 Fluent (`RustyNotepad.FluentMenu.v1`) بظل وزوايا DWM في الوضع الداكن والفاتح (`File`, `Edit`, `View`, قائمة سياق المحرر مع محارف التحكم Unicode الـ17، قائمة سياق التبويب، وقوائم اختيار نهاية السطر والترميز والتكبير من شريط الحالة).
   - شريط بحث واستبدال عائم في أعلى يمين المحرر (`Ctrl+F` / `Ctrl+H`) مع عدّاد مطابقات حي وتظليل جميع المطابقات الظاهرة وأزرار `Aa` / `ab` / `.*` / `Wrap`.
   - صفحة إعدادات Windows 11 مدمجة داخل النافذة (`⚙` / `View -> Settings`): تبديل المظهر فوريًا (`Light` / `Dark` / `System`)، اختيار الخط والحجم والنمط مع معاينة حيّة، تبديل التفاف الأسطر وشريط الحالة وخيارات البدء والتدقيق وأرقام الأسطر وتلوين الكود.
   - حوارات Fluent حديثة للانتقال إلى سطر (`Ctrl+G`) وتأكيد الحفظ (`Save` / `Don't save` / `Cancel`) وحول التطبيق، وشريط تمرير Fluent نحيف، وشريط حالة نظيف تمامًا بدون مربعات `[FSI]`/`[PDI]`.

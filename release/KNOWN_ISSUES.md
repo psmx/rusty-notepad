@@ -1,9 +1,9 @@
-# المشكلات المعروفة والقيود وحالة التوقيع (`N-09` / `N-10`) — Neon Notepad v0.1.0
+# المشكلات المعروفة والقيود وحالة التوقيع — Rusty Notepad v1.0.1
 
 ## 1. حالة التوقيع الرقمي الفعلية (Signing Status)
 - **الحالة الفعلية:** **غير موقّع رقميًا (`Unsigned`)**.
 - **السبب:** لا تتوفر أداة `signtool.exe` ولا شهادة توقيع كود (Code Signing Certificate) على جهاز البناء (`docs/baseline.md`).
-- **التحقق من السلامة:** مرفق ملف `SHA256SUMS.txt` يحتوي بصمات SHA-256 لكل ملفات الإصدار، ويمكن إعادة البناء من حزمة المصدر المرفقة `NeonNotepad-v0.1.0-source.zip`. عند تشغيل `NeonNotepadSetup-v0.1.0-win64.exe` أو `NeonNotepad.exe` على جهاز جديد، قد يظهر تحذير Windows SmartScreen بسبب عدم التوقيع.
+- **التحقق من السلامة:** مرفق ملف `SHA256SUMS.txt` يحتوي بصمات SHA-256 لكل ملفات الإصدار، ويمكن إعادة البناء من حزمة المصدر المرفقة `RustyNotepad-v1.0.1-source.zip`. عند تشغيل `RustyNotepadSetup-v1.0.1-win64.exe` أو `RustyNotepad.exe` على جهاز جديد، قد يظهر تحذير Windows SmartScreen بسبب عدم التوقيع.
 
 ## 2. المعمارية وإصدار النظام المختبران (`N-08`)
 - **المعمارية المدعومة والمختبرة:** `x86_64` (Windows 64-bit, `x86_64-pc-windows-gnu`).

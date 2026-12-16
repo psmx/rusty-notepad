@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn uninstall_removes_app_files_and_preserves_user_data() {
-        let dir = std::env::temp_dir().join(format!("neon-uninstall-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rusty-uninstall-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("locales")).unwrap();
         fs::write(dir.join("RustyNotepad.exe"), b"bin").unwrap();

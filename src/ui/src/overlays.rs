@@ -1801,7 +1801,7 @@ impl SettingsState {
                 );
                 draw_text(
                     rt,
-                    "Rusty Notepad v1.0.0 • Pure Rust • Direct2D / DirectWrite",
+                    "Rusty Notepad v1.0.1 • Pure Rust • Direct2D / DirectWrite",
                     &fonts.small,
                     Rect::new(left + 16.0 * s, y + 34.0 * s, max_w - 170.0 * s, 20.0 * s),
                     &br_muted,

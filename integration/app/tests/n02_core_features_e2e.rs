@@ -1,5 +1,5 @@
 //! Automated end-to-end integration tests (`N-02`, `N-04`, `N-05`) wiring
-//! `notepad-core` (Astra 1) + `notepad-features` (Astra 3) + `notepad-contracts` (Neon).
+//! `notepad-core` + `notepad-features` + `notepad-contracts` E2E integration tests.
 
 use notepad_contracts::*;
 use notepad_core::{CoreEngine, FileSessionStore};
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("neon-n02-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rusty-n02-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp test dir");
     dir
