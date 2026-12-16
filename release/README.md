@@ -1,27 +1,31 @@
-# Rusty Notepad — دليل الاستخدام والبناء
+# Rusty Notepad — User & Build Guide (v1.1.0)
 
-محرر نصوص أصلي سريع وخفيف لنظام Windows (64-bit) مبني بلغة Rust الصرفة وواجهات Windows الأصلية (Win32 / DWM / Direct2D / DirectWrite)، مع دعم كامل للعربية والاتجاهين (RTL/LTR)، وحفظ آمن مطابق بالبايتات للترميزات ونهايات الأسطر، وأدوات اختيارية للمبرمجين بكلفة صفرية على مستخدم النص العادي.
+A fast, lightweight, 1-by-1 Windows 11 Notepad clone written in 100% pure Rust (`Win32` + `DWM` + `Direct2D` + `DirectWrite`), with full English (LTR) & Arabic (RTL) support, byte-exact encodings and line endings, atomic crash-safe saves, and zero-cost optional developer tools.
 
-## التثبيت والتشغيل
-- **المثبّت الأصلي (`RustyNotepadSetup-v<ver>-win64.exe`):**
-  - تشغيل تفاعلي: انقر نقرًا مزدوجًا واتبع الواجهة العربية/الإنجليزية لاختيار مجلد التثبيت والاختصارات والتسجيل في «فتح باستخدام» (دون تغيير المحرر الافتراضي لملفات `.txt`).
-  - تشغيل صامت: `RustyNotepadSetup-v<ver>-win64.exe /S /D="C:\Path\To\RustyNotepad"`
-  - الإزالة: عبر إعدادات Windows (التطبيقات المثبّتة) أو `uninstall.exe` — يحتفظ تلقائيًا بملفاتك الشخصية وإعداداتك في `%LOCALAPPDATA%\RustyNotepad`.
-- **النسخة المحمولة (`RustyNotepad-v<ver>-win64-portable.zip`):**
-  - فك الضغط في أي مجلد وشغّل `RustyNotepad.exe`. وجود ملف `portable.flag` يحفظ الإعدادات داخل مجلد `data\` المجاور للتطبيق.
+## Installation & Running
 
-## خيارات سطر الأوامر
-- `RustyNotepad.exe [ملف1] [ملف2 ...]` — فتح ملف أو عدة ملفات (يدعم المسارات العربية والمسافات).
-- `--profile-dir <path>` — استخدام مجلد ملف تعريف وإعدادات معزول.
-- `--lang <ar-SA|en-US|System>` — تحديد لغة الواجهة.
-- `--new-window` — فتح في نافذة جديدة.
-- `--perf-log <path>` — كتابة سجل محطات الأداء (`JSONL` بوحدة ميكروثانية) لأغراض القياس.
+### Windows Installer (`RustyNotepadSetup-v1.1.0-win64.exe`)
+- **Interactive Setup:** Double-click to choose install folder, Start Menu / Desktop shortcuts, and Windows Default Apps / "Open with" registration. Never hijacks `.txt` silently.
+- **Silent Install:** `RustyNotepadSetup-v1.1.0-win64.exe /S /D="C:\Path\To\RustyNotepad"`
+- **Uninstall:** Remove cleanly from **Windows Settings -> Apps** or run `uninstall.exe`. Personal documents and settings in `%LOCALAPPDATA%\RustyNotepad` are always preserved.
 
-## البناء من المصدر
-المتطلبات: Rust (`stable-x86_64-pc-windows-gnu` أو `msvc`, edition `2024`).
+### Portable ZIP (`RustyNotepad-v1.1.0-win64-portable.zip`)
+- Extract anywhere and launch `RustyNotepad.exe`.
+- The included `portable.flag` file keeps all settings and session data inside an adjacent `data\` folder.
+
+## Command-Line Options
+- `RustyNotepad.exe [file1] [file2 ...]` — Open one or more files (full Unicode/Arabic path and space support).
+- `--profile-dir <path>` — Use an isolated settings and session directory.
+- `--lang <en-US|ar-SA|System>` — Override the UI language for this launch.
+- `--new-window` — Force opening a new window.
+- `--perf-log <path>` — Emit microsecond startup/frame telemetry (`JSONL`).
+- Set `RUSTY_DISABLE_UPDATES=1` in the environment to disable GitHub release checks completely.
+
+## Building from Source
+Requires Rust (`stable-x86_64-pc-windows-gnu` or `msvc`, edition `2024`) on Windows 10/11:
 ```powershell
-cargo test --workspace --offline
-cargo clippy --workspace --all-targets --offline -- -D warnings
-cargo build --release --offline -p notepad-app --bin RustyNotepad
-.\release\build_release.ps1 -Version 1.0.1
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release -p notepad-app --bin RustyNotepad
+powershell -ExecutionPolicy Bypass -File .\release\build_release.ps1 -Version 1.1.0
 ```

@@ -4,12 +4,15 @@
     Portable ZIP, Source ZIP, automated install/upgrade/uninstall/portable verification, and SHA-256 checksums.
 #>
 param(
-    [string]$Version = '1.0.0',
+    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [string]$Version = '1.1.0',
     [switch]$SkipTests
 )
 
 $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+$PackageVersion = (Select-String -Path (Join-Path $RepoRoot 'Cargo.toml') -Pattern '^version = "([^"]+)"').Matches.Groups[1].Value
+if ($Version -ne $PackageVersion) { throw "Release version must match Cargo.toml ($PackageVersion)" }
 $OutDir = Join-Path $PSScriptRoot "v$Version"
 $StagingDir = Join-Path $PSScriptRoot 'staging\payload'
 $PortableDir = Join-Path $PSScriptRoot 'staging\portable'
@@ -128,13 +131,13 @@ try {
         $quoted = $ArgList | ForEach-Object {
             if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
         }
-        $proc = Start-Process -FilePath $ExePath -ArgumentList ($quoted -join ' ') -Wait -PassThru
+        $proc = Start-Process -WindowStyle Hidden -FilePath $ExePath -ArgumentList ($quoted -join ' ') -Wait -PassThru
         return $proc.ExitCode
     }
 
     Write-Host '[7/8] Verifying silent Install -> Launch -> Upgrade -> Uninstall AND Portable mode...'
-    $VerifyDir = Join-Path $env:TEMP "rusty-release-verify-$PID"
-    $PortVerifyDir = Join-Path $env:TEMP "rusty-portable-verify-$PID"
+    $VerifyDir = Join-Path $PSScriptRoot "staging\rusty-release-verify-$PID"
+    $PortVerifyDir = Join-Path $PSScriptRoot "staging\rusty-portable-verify-$PID"
     Remove-Item $VerifyDir, $PortVerifyDir -Recurse -Force -ErrorAction SilentlyContinue
 
     # 7a. Silent install

@@ -1,5 +1,5 @@
 {
-  "app.name": "المفكرة",
+  "app.name": "Rusty Notepad",
   "menu.file": "ملف",
   "menu.edit": "تحرير",
   "menu.view": "عرض",
@@ -174,7 +174,7 @@
   "command.settings.apply_patch": "تطبيق الإعدادات",
   "command.settings.reset_defaults": "استعادة الإعدادات الافتراضية",
   "command.settings.wipe_session_snapshots": "مسح نسخ الاستعادة…",
-  "command.help.open_about": "حول المفكرة",
+  "command.help.open_about": "حول Rusty Notepad",
   "command.help.open_shortcuts": "اختصارات لوحة المفاتيح",
   "command.diagnostics.export_snapshot": "تصدير بيانات التشخيص…",
   "markdown.mode.source": "مصدر Markdown",

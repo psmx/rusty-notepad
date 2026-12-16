@@ -57,6 +57,21 @@ pub trait SearchService: Send + Sync {
         cancel: &CancellationToken,
     ) -> EditorResult<Vec<SearchMatch>>;
 
+    /// Single-pass bounded match collection returning `(matches, truncated)` so live Find
+    /// highlighting stays O(N) and never freezes on documents with thousands of hits.
+    fn find_bounded<S: DocumentSnapshotReader>(
+        &self,
+        snapshot: &S,
+        query: &SearchQuery,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> EditorResult<(Vec<SearchMatch>, bool)> {
+        let mut all = self.find_all(snapshot, query, cancel)?;
+        let truncated = all.len() > limit;
+        all.truncate(limit);
+        Ok((all, truncated))
+    }
+
     /// Builds a single atomic `EditBatch` stamped with `snapshot.revision()` so stale replaces fail safely.
     fn build_replace_all_batch<S: DocumentSnapshotReader>(
         &self,

@@ -1,5 +1,5 @@
 {
-  "app.name": "Notepad",
+  "app.name": "Rusty Notepad",
   "menu.file": "File",
   "menu.edit": "Edit",
   "menu.view": "View",
@@ -162,7 +162,7 @@
   "command.settings.apply_patch": "Apply settings",
   "command.settings.reset_defaults": "Restore defaults",
   "command.settings.wipe_session_snapshots": "Clear recovery copies…",
-  "command.help.open_about": "About Notepad",
+  "command.help.open_about": "About Rusty Notepad",
   "command.help.open_shortcuts": "Keyboard shortcuts",
   "command.diagnostics.export_snapshot": "Export diagnostics…",
   "markdown.mode.source": "Markdown source",

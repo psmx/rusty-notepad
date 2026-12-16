@@ -167,8 +167,32 @@ fn main() {
     let ico_bytes = build_ico(&[16, 24, 32, 48, 64, 128]);
     fs::write(&ico_path, ico_bytes).expect("write notepad.ico");
 
+    let version = env!("CARGO_PKG_VERSION");
+    let numbers = version.replace('.', ",");
     let rc = format!(
-        "1 ICON \"{}\"\n",
+        r#"1 ICON "{}"
+1 VERSIONINFO
+FILEVERSION {numbers},0
+PRODUCTVERSION {numbers},0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+   BLOCK "040904B0"
+   BEGIN
+     VALUE "FileDescription", "Rusty Notepad\0"
+     VALUE "FileVersion", "{version}\0"
+     VALUE "ProductName", "Rusty Notepad\0"
+     VALUE "ProductVersion", "{version}\0"
+   END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+   VALUE "Translation", 0x409, 1200
+ END
+END
+"#,
         ico_path.display().to_string().replace('\\', "\\\\")
     );
     fs::write(&rc_path, rc).expect("write app.rc");

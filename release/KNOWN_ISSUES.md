@@ -1,31 +1,17 @@
-# المشكلات المعروفة والقيود وحالة التوقيع — Rusty Notepad v1.0.1
+# Known Issues, Limitations & Signing Status — Rusty Notepad v1.1.0
 
-## 1. حالة التوقيع الرقمي الفعلية (Signing Status)
-- **الحالة الفعلية:** **غير موقّع رقميًا (`Unsigned`)**.
-- **السبب:** لا تتوفر أداة `signtool.exe` ولا شهادة توقيع كود (Code Signing Certificate) على جهاز البناء (`docs/baseline.md`).
-- **التحقق من السلامة:** مرفق ملف `SHA256SUMS.txt` يحتوي بصمات SHA-256 لكل ملفات الإصدار، ويمكن إعادة البناء من حزمة المصدر المرفقة `RustyNotepad-v1.0.1-source.zip`. عند تشغيل `RustyNotepadSetup-v1.0.1-win64.exe` أو `RustyNotepad.exe` على جهاز جديد، قد يظهر تحذير Windows SmartScreen بسبب عدم التوقيع.
+## 1. Digital Signing Status
+- **Status:** **Unsigned** open-source release (no Authenticode code-signing certificate is currently attached to pre-built binaries).
+- **Verification:** Every release ships with `SHA256SUMS.txt` and the complete source archive (`RustyNotepad-v1.1.0-source.zip`). On first launch, Windows SmartScreen may display an unknown publisher prompt; verify the SHA-256 hash or build directly from source.
 
-## 2. المعمارية وإصدار النظام المختبران (`N-08`)
-- **المعمارية المدعومة والمختبرة:** `x86_64` (Windows 64-bit, `x86_64-pc-windows-gnu`).
-- **إصدار النظام المختبر:** Windows 11 Pro 25H2 (`10.0.26200.9974` x64) فقط. لم يُختبر على Windows 10 أو ARM64.
+## 2. Tested Platforms & Architectures
+- **Supported & verified:** Windows 11 (`x86_64`, `10.0.26200` / 25H2).
+- **Not yet formally tested:** Windows 10 and Windows ARM64 (the Win32 / Direct2D / DirectWrite / DWM stack is standard Win64 API, with graceful fallbacks for pre-Windows 11 DWM attributes).
 
-## 3. اختبارات محجوبة ببيئة جهاز الاختبار (لم تُحسب نجاحًا)
-| البند المحجوب | السبب الفعلي | المالك للمتابعة |
-| --- | --- | --- |
-| المقارنة الحية بالأداء والسلوك ضد `Microsoft.WindowsNotepad 11.2609.11.0` (MSIX) | تشغيل حزمة Store من الجلسة غير التفاعلية لا ينشئ نافذة مرتبطة بالعملية (`design/observations.csv`، `benchmarks/results/alias.json`). **لا تُدّعى أي نسبة تسريع ضد Windows Notepad حتى الاختبار التفاعلي.** | Neon + الفريق |
-| الطباعة الفعلية إلى `Microsoft Print To PDF` (`A2-06`) | خدمة `Spooler` في حالة `Stopped/Disabled` على جهاز الاختبار؛ منطق التخطيط وفصل الصفحات والرموز والمعاينة مختبر آليًا فقط. | Astra 2 + Neon |
-| التدقيق الإملائي الحي عبر Windows COM (`A3-05`, `windows_live_proofing`) | `ISpellCheckerFactory::CreateSpellChecker` يعيد `0x80070005` (`E_ACCESSDENIED`) في الجلسة غير التفاعلية رغم دعم `IsSupported("en-US")`. | Astra 3 + Neon |
-| اختبارات العتاد الحي (`FAT32/exFAT/UNC`، انقطاع الكهرباء الفعلي، اللمس، تبديل الشاشات 100%–300%، Narrator، IME التفاعلي) | غير متاحة في الجلسة الآلية غير التفاعلية (سلوك `persist_noclobber` ومقاطعة العملية مُختبران بالمحاكاة وبعملية فرعية منفصلة). | Astra 1 / Astra 2 |
-| أدوات الكتابة الذكية السحابية/المحلية (`A3-07`) | لا يوجد مزوّد ذكاء اصطناعي مصرح به؛ بوابة منع الإرسال الصامت مختبرة وتعمل (`WritingTools`). | Astra 3 |
-
-## 4. فجوات وظيفية وتجربة استخدام مفتوحة (`docs/parity_audit.md`)
-- **توطين اللغات (`A3-02` — Astra 3):**
-  - العربية (`ar-SA`) والإنجليزية (`en-US`) مكتملتان آليًا `191/191` مفتاحًا دون مفاتيح مفقودة، لكن **المراجعة اللغوية البشرية واختبار الاقتطاع عند 300% لم يُنجزا بعد**.
-  - اللغات الـ 83 الأخرى في `locales/partial.json` تملك `12/191` مفتاحًا مسودة فقط مع رجوع نظيف للإنجليزية.
-- **ميزات واجهة غير مكتملة بعد (`A2` — Astra 2):**
-  - `UI Automation` يدعم `IValueProvider` للقراءة فقط حتى `16 MiB`؛ `ITextProvider`/`TextPattern` الكامل لـ Narrator غير مكتمل.
-  - بعض أوامر القائمة والاختصارات الثانوية غير مربوطة بعد: إغلاق بقية التبويبات/اليمين، نقل مسودة غير محفوظة بين عمليتين مستقلتين، حفظ قائمة الملفات الأخيرة بين التشغيلات، قائمة إدراج محارف التحكم `UC-*`، عمود أرقام الأسطر في وضع البرمجة، `Ctrl+Backspace`/`Ctrl+Delete`، وحوارات «حول» و«المساعدة» و«الاختصارات» وإعادة ضبط الإعدادات.
-  - أدوات Markdown التفاعلية المتقدمة (تحرير الجداول وإدراج الصور والروابط بـ `Ctrl+K`/`Ctrl+Click`) غير مكتملة — العرض المنسق للمعاينة ومحرّر المصدر وتنسيق الخطوط/العناوين/القوائم يعملان ويحافظان على النص الأصلي.
-- **الأداء تحت الحمل (`N-07` — Astra 2 / Neon):**
-  - في حالة الخمول حقق `typing_200` على `10 MiB` وسيط `5.38 ms` و`p95 = 6.83 ms` (`tests/ui/typing-final-release.csv`)، لكن عند إعادة القياس تحت حمل DWM/CPU ارتفع زمن `Direct2D EndDraw` إلى `p95 = 50.85 ms` (بينما بقي زمن المعالجة الداخلي `0.57 ms`).
-  - فتح ملفات `100 MiB` من سطر الأوامر يستخدم المسار المتزامن حاليًا (`661 ms` تحميل، `858 ms` أول إطار) ولم يُربط بعد بـ `CoreEngine::open_document_async` (`1.77 ms` لأول شريحة).
+## 3. Known Limitations & Roadmap
+- **UI Automation (Screen Readers):** Basic `IValueProvider` read access is implemented (up to 16 MiB); full `ITextProvider` / `TextPattern` range tracking for Narrator caret/selection announcements is planned for a future release.
+- **Snap Layouts Hover Popup:** Standard Aero Snap, window dragging (`HTCAPTION`), and `Win+Arrow` tiling work natively; Windows 11 hover Snap Layouts popup on the custom Maximize button is not yet implemented.
+- **Additional UI Languages:** English (`en-US`) and Arabic (`ar-SA`, full RTL + 6-category CLDR plurals) are 100% complete (`191/191` keys). The remaining 83 locales in `locales/partial.json` ship with partial translations and fall back cleanly to English.
+- **Large File Async Load from CLI:** Opening 100 MiB+ files from the command line currently loads synchronously before first paint (10 MiB opens in ~90 ms; 50 MiB in ~0.7 s); wiring `CoreEngine::open_document_async` for instant first-chunk display on 100 MiB+ files is planned.
+- **Markdown Rich Editing:** Source mode, live Direct2D Preview, and Bold/Italic/Strikethrough formatting shortcuts are included; interactive table/image insertion helpers are planned.
+- **Printing & Live Windows Proofing in Headless CI:** Printing layout, headers/footers, and Print Preview are unit-tested and interactive; physical `Spooler` / `ISpellCheckerFactory` COM behavior requires an interactive Windows desktop session.

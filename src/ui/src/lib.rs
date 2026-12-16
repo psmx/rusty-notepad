@@ -12,6 +12,8 @@ mod printing;
 mod sessions;
 mod theme;
 mod tools;
+#[cfg(windows)]
+mod updates;
 mod view;
 
 #[derive(Clone)]
@@ -28,6 +30,8 @@ struct Tab {
     sel: Selection,
     top: u32,
     offset: u32,
+    scroll_x: f32,
+    scroll_y: f32,
     direction: ParagraphDirection,
 }
 
@@ -45,6 +49,8 @@ impl Tab {
             sel: Selection::default(),
             top: 0,
             offset: 0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
             direction,
         }
     }
@@ -58,12 +64,16 @@ pub enum CloseChoice {
 }
 
 type Launcher = Box<dyn Fn(Option<&Path>) -> EditorResult<()>>;
+type LocaleLoader<L> = Box<dyn Fn(&str) -> Option<L>>;
+pub(crate) type WindowPlacement = (i32, i32, u32, u32, bool);
 pub struct UiApp<E: DocumentEngine, L: LocalizationService, S: SearchService> {
     saved_session: std::cell::RefCell<Option<SessionSnapshot>>,
+    window_placement: std::cell::Cell<Option<WindowPlacement>>,
     recovery: Option<sessions::Recovery<E>>,
     tools: tools::Tools<E::Snapshot>,
     engine: E,
     locale: L,
+    locale_loader: Option<LocaleLoader<L>>,
     search: S,
     settings: AppSettings,
     tabs: Vec<Tab>,
@@ -130,10 +140,12 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
         let tabs = vec![Tab::new(doc.id, editor.paragraph_direction)];
         Self {
             saved_session: Default::default(),
+            window_placement: std::cell::Cell::new(None),
             recovery: None,
             tools: Default::default(),
             engine,
             locale,
+            locale_loader: None,
             search,
             settings,
             tabs,
@@ -142,6 +154,40 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
             recent: vec![],
             closed: vec![],
         }
+    }
+
+    pub fn with_locale_loader(mut self, f: impl Fn(&str) -> Option<L> + 'static) -> Self {
+        self.locale_loader = Some(Box::new(f));
+        self
+    }
+
+    pub fn set_ui_language(&mut self, tag: &str) -> bool {
+        self.settings.localization.ui_language = tag.to_owned();
+        if let Some(loader) = &self.locale_loader
+            && let Some(next) = loader(tag)
+        {
+            self.locale = next;
+            return true;
+        }
+        false
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.engine.can_undo(self.id())
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.engine.can_redo(self.id())
+    }
+
+    pub(crate) fn set_window_placement(&self, x: i32, y: i32, w: u32, h: u32, maximized: bool) {
+        if w >= 320 && h >= 200 {
+            self.window_placement.set(Some((x, y, w, h, maximized)));
+        }
+    }
+
+    pub(crate) fn saved_window_placement(&self) -> Option<WindowPlacement> {
+        self.window_placement.get()
     }
 
     pub fn settings(&self) -> &AppSettings {

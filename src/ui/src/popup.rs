@@ -33,6 +33,25 @@ pub enum MenuAction {
     CloseTabsToRight(usize),
     CloseTabIndex(usize),
     SetLanguage(Option<String>),
+    TextBoxCut,
+    TextBoxCopy,
+    TextBoxPaste,
+    TextBoxDelete,
+    TextBoxSelectAll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupAlign {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug)]
+pub enum PopupKeyOutcome {
+    Consumed,
+    Activated(MenuAction),
+    SwitchMenu(isize),
+    Close,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +76,7 @@ pub enum PopupOrigin {
     MenuBar(usize),
     ContextEditor,
     ContextTab(usize),
+    ContextTextBox,
     StatusEol,
     StatusEncoding,
     StatusZoom,
@@ -91,7 +111,28 @@ thread_local! {
     static ACTIVE_POPUP: RefCell<Option<Box<PopupInner>>> = const { RefCell::new(None) };
 }
 
-fn measure_layer(items: &[MenuEntry], dpi: u32, rtl: bool) -> (i32, i32, Vec<Rect>) {
+fn measure_text_width(dw: &IDWriteFactory, text: &str, fmt: &IDWriteTextFormat) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let u16s: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        if let Ok(layout) = dw.CreateTextLayout(&u16s, fmt, 1000.0, 40.0) {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_ok() {
+                return m.widthIncludingTrailingWhitespace.ceil();
+            }
+        }
+    }
+    text.chars().count() as f32 * 7.5
+}
+
+fn measure_layer(
+    dw: &IDWriteFactory,
+    fonts: &UiFonts,
+    items: &[MenuEntry],
+    dpi: u32,
+) -> (i32, i32, Vec<Rect>) {
     let s = dpi.max(96) as f32 / 96.0;
     let pad_y = (5.0 * s).round();
     let item_h = (30.0 * s).round();
@@ -102,22 +143,22 @@ fn measure_layer(items: &[MenuEntry], dpi: u32, rtl: bool) -> (i32, i32, Vec<Rec
             MenuEntry::Item {
                 label, shortcut, ..
             } => {
-                let lw = label.chars().count() as f32 * 7.4 * s;
+                let lw = measure_text_width(dw, label, &fonts.body);
                 let sw = if shortcut.is_empty() {
                     0.0
                 } else {
-                    (shortcut.chars().count() as f32 * 6.8 + 26.0) * s
+                    measure_text_width(dw, shortcut, &fonts.small_ltr) + 28.0 * s
                 };
-                max_w = max_w.max((lw + sw + 58.0 * s).round());
+                max_w = max_w.max((lw + sw + 56.0 * s).round());
             }
             MenuEntry::Submenu { label, .. } => {
-                let lw = label.chars().count() as f32 * 7.4 * s;
-                max_w = max_w.max((lw + 64.0 * s).round());
+                let lw = measure_text_width(dw, label, &fonts.body);
+                max_w = max_w.max((lw + 68.0 * s).round());
             }
             MenuEntry::Separator => {}
         }
     }
-    let w = max_w.min(360.0 * s).round();
+    let w = max_w.min(420.0 * s).round();
     let mut y = pad_y;
     let mut rects = Vec::with_capacity(items.len());
     for item in items {
@@ -133,11 +174,10 @@ fn measure_layer(items: &[MenuEntry], dpi: u32, rtl: bool) -> (i32, i32, Vec<Rec
         }
     }
     let h = (y + pad_y).round();
-    let _ = rtl;
     (w as i32, h as i32, rects)
 }
 
-fn clamp_to_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+fn clamp_to_monitor(x: i32, y: i32, w: i32, h: i32, open_above: bool) -> (i32, i32) {
     unsafe {
         let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -147,7 +187,13 @@ fn clamp_to_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
         if GetMonitorInfoW(mon, &mut info).as_bool() {
             let wr = info.rcWork;
             let cx = x.min(wr.right - w - 4).max(wr.left + 4);
-            let cy = if y + h > wr.bottom - 4 && y - h >= wr.top + 4 {
+            let cy = if open_above {
+                if y - h >= wr.top + 4 {
+                    y - h
+                } else {
+                    y.min(wr.bottom - h - 4).max(wr.top + 4)
+                }
+            } else if y + h > wr.bottom - 4 && y - h >= wr.top + 4 {
                 y - h
             } else {
                 y.min(wr.bottom - h - 4).max(wr.top + 4)
@@ -155,7 +201,7 @@ fn clamp_to_monitor(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
             return (cx, cy);
         }
     }
-    (x, y)
+    (x, if open_above { y - h } else { y })
 }
 
 fn ensure_popup_class() -> Result<()> {
@@ -175,18 +221,27 @@ fn ensure_popup_class() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_layer(
     owner: HWND,
+    dw: &IDWriteFactory,
+    fonts: &UiFonts,
     items: Vec<MenuEntry>,
     screen_x: i32,
     screen_y: i32,
+    align: PopupAlign,
+    open_above: bool,
     dpi: u32,
     rtl: bool,
     pal: &ThemePalette,
 ) -> Result<PopupLayer> {
     ensure_popup_class()?;
-    let (w, h, rects) = measure_layer(&items, dpi, rtl);
-    let (x, y) = clamp_to_monitor(screen_x, screen_y, w, h);
+    let (w, h, rects) = measure_layer(dw, fonts, &items, dpi);
+    let anchor_x = match align {
+        PopupAlign::Left => screen_x,
+        PopupAlign::Right => screen_x - w,
+    };
+    let (x, y) = clamp_to_monitor(anchor_x, screen_y, w, h, open_above);
     let hwnd = unsafe {
         let inst = HINSTANCE(GetModuleHandleW(None)?.0);
         CreateWindowExW(
@@ -256,7 +311,6 @@ fn paint_layer(
             )?),
         };
         let br_bg = rt.CreateSolidColorBrush(&d2d_color(pal.popup_bg), None)?;
-        let br_border = rt.CreateSolidColorBrush(&d2d_color(pal.border_strong), None)?;
         let br_sep = rt.CreateSolidColorBrush(&d2d_color(pal.border), None)?;
         let br_hover = rt.CreateSolidColorBrush(&d2d_color(pal.hover), None)?;
         let br_fg = rt.CreateSolidColorBrush(&d2d_color(pal.fg), None)?;
@@ -268,12 +322,6 @@ fn paint_layer(
         rt.FillRectangle(
             &Rect::new(0.0, 0.0, layer.w as f32, layer.h as f32).d2d(),
             &br_bg,
-        );
-        rt.DrawRectangle(
-            &Rect::new(0.5, 0.5, layer.w as f32 - 1.0, layer.h as f32 - 1.0).d2d(),
-            &br_border,
-            1.0,
-            None,
         );
 
         for (i, entry) in layer.items.iter().enumerate() {
@@ -359,10 +407,14 @@ fn paint_layer(
                             dw,
                             rt,
                             shortcut,
-                            &fonts.small,
+                            &fonts.small_ltr,
                             sc_rect,
                             sc_br,
-                            DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            if layer.rtl {
+                                DWRITE_TEXT_ALIGNMENT_LEADING
+                            } else {
+                                DWRITE_TEXT_ALIGNMENT_TRAILING
+                            },
                         );
                     }
                 }
@@ -448,17 +500,40 @@ fn open_submenu_for(inner: &mut PopupInner, idx: usize) {
         let _ = GetWindowRect(inner.root.hwnd, &mut wr);
     }
     let item_y = inner.root.rects[idx].y as i32;
-    let sx = if inner.root.rtl {
-        wr.left - 220
+    let (sub_w, _sub_h, _) = measure_layer(&inner.dw, &inner.fonts, items, inner.root.dpi);
+    let mut sx = if inner.root.rtl {
+        wr.left - sub_w + 4
     } else {
         wr.right - 4
     };
+    unsafe {
+        let mon = MonitorFromWindow(inner.root.hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut info).as_bool() {
+            let work = info.rcWork;
+            if inner.root.rtl && sx < work.left + 4 && wr.right - 4 + sub_w <= work.right - 4 {
+                sx = wr.right - 4;
+            } else if !inner.root.rtl
+                && sx + sub_w > work.right - 4
+                && wr.left - sub_w + 4 >= work.left + 4
+            {
+                sx = wr.left - sub_w + 4;
+            }
+        }
+    }
     let sy = wr.top + item_y - 4;
     if let Ok(mut layer) = create_layer(
         inner.owner,
+        &inner.dw,
+        &inner.fonts,
         items.clone(),
         sx,
         sy,
+        PopupAlign::Left,
+        false,
         inner.root.dpi,
         inner.root.rtl,
         &inner.pal,
@@ -538,7 +613,10 @@ unsafe extern "system" fn popup_wnd_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) 
                                 let _ = InvalidateRect(Some(h), None, false);
                             }
                             if let Some(i) = new_hover {
-                                if matches!(inner.root.items[i], MenuEntry::Submenu { .. }) {
+                                if matches!(
+                                    inner.root.items[i],
+                                    MenuEntry::Submenu { enabled: true, .. }
+                                ) {
                                     open_submenu_for(inner, i);
                                 } else if let Some((_, old)) = inner.sub.take() {
                                     unsafe {
@@ -682,12 +760,16 @@ impl PopupController {
         items: Vec<MenuEntry>,
         screen_x: i32,
         screen_y: i32,
+        align: PopupAlign,
+        open_above: bool,
         dpi: u32,
         rtl: bool,
     ) -> Result<()> {
         self.close();
         let fonts = UiFonts::new(dw, dpi, rtl)?;
-        let mut root = create_layer(owner, items, screen_x, screen_y, dpi, rtl, &pal)?;
+        let mut root = create_layer(
+            owner, dw, &fonts, items, screen_x, screen_y, align, open_above, dpi, rtl, &pal,
+        )?;
         let _ = paint_layer(d2, dw, &fonts, &pal, &mut root);
         ACTIVE_POPUP.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(PopupInner {
@@ -729,17 +811,19 @@ impl PopupController {
         act
     }
 
-    /// Keyboard navigation while menu is open. Returns `Some(action)` if Enter activates an item.
-    pub fn handle_key(&mut self, key: VIRTUAL_KEY) -> Option<MenuAction> {
+    /// Keyboard navigation while menu is open (handles submenus & RTL direction).
+    pub fn handle_key(&mut self, key: VIRTUAL_KEY) -> PopupKeyOutcome {
         if !self.is_open() {
-            return None;
+            return PopupKeyOutcome::Consumed;
         }
-        let mut activated: Option<MenuAction> = None;
+        let is_menubar = matches!(self.origin, Some(PopupOrigin::MenuBar(_)));
+        let mut outcome = PopupKeyOutcome::Consumed;
         ACTIVE_POPUP.with(|cell| {
             let mut slot = cell.borrow_mut();
             let Some(inner) = slot.as_deref_mut() else {
                 return;
             };
+            let rtl = inner.root.rtl;
             let step = |layer: &mut PopupLayer, dir: isize| {
                 let n = layer.items.len();
                 if n == 0 {
@@ -766,7 +850,18 @@ impl PopupController {
                     }
                 }
             };
+            let open_sub_key = if rtl { VK_LEFT } else { VK_RIGHT };
+            let close_sub_key = if rtl { VK_RIGHT } else { VK_LEFT };
             match key {
+                VK_ESCAPE => {
+                    if let Some((_, old)) = inner.sub.take() {
+                        unsafe {
+                            let _ = DestroyWindow(old.hwnd);
+                        }
+                    } else {
+                        outcome = PopupKeyOutcome::Close;
+                    }
+                }
                 VK_DOWN => {
                     if let Some((_, sub)) = &mut inner.sub {
                         step(sub, 1);
@@ -781,22 +876,29 @@ impl PopupController {
                         step(&mut inner.root, -1);
                     }
                 }
-                VK_RIGHT => {
+                k if k == open_sub_key => {
                     if inner.sub.is_none()
                         && let Some(i) = inner.root.hover
-                        && matches!(inner.root.items[i], MenuEntry::Submenu { .. })
+                        && matches!(
+                            inner.root.items[i],
+                            MenuEntry::Submenu { enabled: true, .. }
+                        )
                     {
                         open_submenu_for(inner, i);
                         if let Some((_, sub)) = &mut inner.sub {
                             step(sub, 1);
                         }
+                    } else if is_menubar {
+                        outcome = PopupKeyOutcome::SwitchMenu(1);
                     }
                 }
-                VK_LEFT => {
+                k if k == close_sub_key => {
                     if let Some((_, old)) = inner.sub.take() {
                         unsafe {
                             let _ = DestroyWindow(old.hwnd);
                         }
+                    } else if is_menubar {
+                        outcome = PopupKeyOutcome::SwitchMenu(-1);
                     }
                 }
                 VK_RETURN => {
@@ -808,7 +910,7 @@ impl PopupController {
                                 ..
                             } = &sub.items[i]
                         {
-                            activated = Some(action.clone());
+                            outcome = PopupKeyOutcome::Activated(action.clone());
                         }
                     } else if let Some(i) = inner.root.hover {
                         match &inner.root.items[i] {
@@ -816,7 +918,7 @@ impl PopupController {
                                 action,
                                 enabled: true,
                                 ..
-                            } => activated = Some(action.clone()),
+                            } => outcome = PopupKeyOutcome::Activated(action.clone()),
                             MenuEntry::Submenu { enabled: true, .. } => {
                                 open_submenu_for(inner, i);
                                 if let Some((_, sub)) = &mut inner.sub {
@@ -830,10 +932,13 @@ impl PopupController {
                 _ => {}
             }
         });
-        if activated.is_some() {
+        if matches!(
+            outcome,
+            PopupKeyOutcome::Activated(_) | PopupKeyOutcome::Close
+        ) {
             self.close();
         }
-        activated
+        outcome
     }
 }
 

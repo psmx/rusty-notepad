@@ -68,7 +68,7 @@ fn uninstall_directory(install_dir: &Path, no_reg: bool) -> Result<(), String> {
     }
     let locales_dir = install_dir.join("locales");
     if locales_dir.is_dir() {
-        let _ = fs::remove_dir_all(&locales_dir);
+        let _ = fs::remove_dir(&locales_dir);
     }
 
     if !no_reg {

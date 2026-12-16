@@ -110,6 +110,29 @@ impl InstallOptions {
 
 pub fn perform_install(opts: &InstallOptions) -> Result<usize, String> {
     let dir = &opts.target_dir;
+    if !cfg!(test)
+        && ![APP_EXE_NAME, "uninstall.exe"].iter().all(|name| {
+            payload::PAYLOAD_FILES
+                .iter()
+                .any(|(path, data)| path == name && data.starts_with(b"MZ"))
+        })
+    {
+        return Err(
+            "Missing application payload. Build setup with release/build_release.ps1.".into(),
+        );
+    }
+    if !dir.is_absolute() {
+        return Err("Choose an absolute installation path.".into());
+    }
+    if dir.is_dir()
+        && !dir.join("install_manifest.txt").is_file()
+        && std::fs::read_dir(dir)
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_some()
+    {
+        return Err("Select an empty folder or an existing Rusty Notepad installation.".into());
+    }
     std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create target dir: {e}"))?;
 
     let mut total_bytes: u64 = 0;
@@ -135,12 +158,12 @@ pub fn perform_install(opts: &InstallOptions) -> Result<usize, String> {
         if opts.create_start_menu
             && let Some(lnk) = start_menu_shortcut_path()
         {
-            let _ = create_shortcut(&lnk, &exe_path, dir);
+            create_shortcut(&lnk, &exe_path, dir)?;
         }
         if opts.create_desktop
             && let Some(lnk) = desktop_shortcut_path()
         {
-            let _ = create_shortcut(&lnk, &exe_path, dir);
+            create_shortcut(&lnk, &exe_path, dir)?;
         }
     }
 
@@ -296,9 +319,9 @@ unsafe extern "system" fn wnd_proc(
             add(
                 "BUTTON",
                 if ar {
-                    "التسجيل في قائمة «فتح باستخدام» (دون تغيير المحرر الافتراضي لـ .txt)"
+                    "اختيار رستي لفتح .txt وملفات النص في إعدادات Windows"
                 } else {
-                    "Register in Windows \"Open with\" (keeps your default .txt app)"
+                    "Choose defaults for .txt and other text files in Windows Settings"
                 },
                 WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
                 20,
@@ -398,6 +421,27 @@ unsafe extern "system" fn wnd_proc(
                                 PCWSTR(title.as_ptr()),
                                 MB_OK | MB_ICONINFORMATION,
                             );
+                            if opts.register_open_with {
+                                use windows::{Win32::UI::Shell::ShellExecuteW, core::w};
+                                let result = ShellExecuteW(
+                                    Some(hwnd),
+                                    w!("open"),
+                                    w!("ms-settings:defaultapps?registeredAppUser=Rusty%20Notepad"),
+                                    None,
+                                    None,
+                                    SW_SHOW,
+                                );
+                                if result.0 as isize <= 32 {
+                                    MessageBoxW(
+                                        Some(hwnd),
+                                        w!(
+                                            "Open Settings > Apps > Default apps and select Rusty Notepad."
+                                        ),
+                                        PCWSTR(title.as_ptr()),
+                                        MB_OK,
+                                    );
+                                }
+                            }
                             let _ = DestroyWindow(hwnd);
                         }
                     }

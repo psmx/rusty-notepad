@@ -71,7 +71,11 @@ fn run_app() -> Result<(), String> {
     let cli_profile_for_child = args.profile_dir.clone();
     let lang_for_child = args.language_override.clone();
 
+    let system_locale_for_reload = system_locale.clone();
     let mut app = UiApp::new(engine, i18n, FeatureSearchEngine, settings)
+        .with_locale_loader(move |pref| {
+            CatalogLocalization::new(pref, &system_locale_for_reload).ok()
+        })
         .with_syntax(FeatureSyntaxEngine::new(guard_bytes))
         .with_proofing(proofing)
         .with_markdown(FeatureMarkdown {

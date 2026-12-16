@@ -304,6 +304,26 @@ impl SearchService for FeatureSearchEngine {
         Ok(hits)
     }
 
+    fn find_bounded<S: DocumentSnapshotReader>(
+        &self,
+        snapshot: &S,
+        query: &SearchQuery,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> EditorResult<(Vec<SearchMatch>, bool)> {
+        let mut hits = Vec::with_capacity(limit.min(256));
+        let mut truncated = false;
+        scan(snapshot, query, cancel, |r, s| {
+            if hits.len() >= limit {
+                truncated = true;
+                return Ok(false);
+            }
+            hits.push(to_match(snapshot, r, s)?);
+            Ok(true)
+        })?;
+        Ok((hits, truncated))
+    }
+
     fn build_replace_all_batch<S: DocumentSnapshotReader>(
         &self,
         snapshot: &S,

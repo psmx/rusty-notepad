@@ -60,6 +60,8 @@ pub enum HitTarget {
     CaptionClose,
     Tab(usize),
     TabClose(usize),
+    TabScrollLeft,
+    TabScrollRight,
     NewTab,
     Menu(usize),
     SettingsButton,
@@ -99,6 +101,7 @@ pub struct ScrollState {
     pub total_lines: u32,
     pub visible_lines: u32,
     pub top_line: u32,
+    pub force_show_v: bool,
     pub show_h: bool,
     pub h_max: f32,
     pub h_page: f32,
@@ -119,6 +122,10 @@ pub struct ChromeLayout {
     pub editor_bottom: f32,
     pub editor_rect: Rect,
     pub icon_rect: Rect,
+    pub tab_scroll_left: Rect,
+    pub tab_scroll_right: Rect,
+    pub tab_start_idx: usize,
+    pub tab_visible_slots: usize,
     pub tab_rects: Vec<(usize, Rect, Rect)>,
     pub new_tab_rect: Rect,
     pub min_rect: Rect,
@@ -149,6 +156,7 @@ impl ChromeLayout {
         show_status: bool,
         tab_count: usize,
         active_tab: usize,
+        tab_scroll: usize,
         menu_labels: &[String; 3],
         status: &StatusData,
         scroll: &ScrollState,
@@ -189,26 +197,57 @@ impl ChromeLayout {
             icon_size,
         );
 
-        // Tabs strip between icon and caption buttons
-        let tabs_start = (40.0 * s).round();
+        // Tabs strip between icon and caption buttons (with overflow scroll arrows)
+        let tabs_start_base = (40.0 * s).round();
         let new_btn_w = (32.0 * s).round();
         let new_btn_h = (28.0 * s).round();
-        let drag_reserve = (48.0 * s).round();
-        let avail_tabs = (wf - cap_w * 3.0 - tabs_start - new_btn_w - drag_reserve).max(80.0 * s);
+        let scroll_btn_w = (24.0 * s).round();
+        let drag_reserve = if wf < 520.0 * s {
+            (8.0 * s).round()
+        } else {
+            (48.0 * s).round()
+        };
+        let raw_avail =
+            (wf - cap_w * 3.0 - tabs_start_base - new_btn_w - drag_reserve - 6.0 * s).max(52.0 * s);
         let max_tab_w = (224.0 * s).round();
-        let min_tab_w = (92.0 * s).round();
+        let min_tab_w = (96.0 * s).round();
+        let fit_without_scroll = ((raw_avail / min_tab_w).floor() as usize).max(1);
+        let needs_scroll = !focus_mode && tab_count > fit_without_scroll;
+
+        let tabs_start = if needs_scroll {
+            tabs_start_base + scroll_btn_w + (2.0 * s).round()
+        } else {
+            tabs_start_base
+        };
+        let avail_tabs = if needs_scroll {
+            (raw_avail - scroll_btn_w * 2.0 - 6.0 * s).max(52.0 * s)
+        } else {
+            raw_avail
+        };
         let visible_slots = ((avail_tabs / min_tab_w).floor() as usize)
             .max(1)
             .min(tab_count.max(1));
-        let start_idx = if active_tab >= visible_slots {
-            active_tab + 1 - visible_slots
-        } else {
-            0
+        let max_start = tab_count.saturating_sub(visible_slots);
+        let mut start_idx = tab_scroll.min(max_start);
+        if active_tab < start_idx {
+            start_idx = active_tab;
+        } else if active_tab >= start_idx + visible_slots {
+            start_idx = (active_tab + 1 - visible_slots).min(max_start);
         }
-        .min(tab_count.saturating_sub(visible_slots));
         let tab_w = (avail_tabs / visible_slots as f32).clamp(min_tab_w.min(avail_tabs), max_tab_w);
         let tab_top = (6.0 * s).round();
         let tab_h = (title_h - tab_top).max(0.0);
+
+        let tab_scroll_left = if needs_scroll {
+            Rect::new(
+                flip(tabs_start_base, scroll_btn_w),
+                (8.0 * s).round(),
+                scroll_btn_w,
+                new_btn_h,
+            )
+        } else {
+            Rect::default()
+        };
 
         let mut tab_rects = Vec::with_capacity(visible_slots);
         if !focus_mode {
@@ -229,11 +268,25 @@ impl ChromeLayout {
                 tab_rects.push((idx, tr, Rect::new(cx, cy, close_sz, close_sz)));
             }
         }
-        let new_x = flip(
-            tabs_start + tab_rects.len() as f32 * tab_w + (4.0 * s).round(),
-            new_btn_w,
-        );
-        let new_tab_rect = if focus_mode {
+        let tabs_end_logical = tabs_start + tab_rects.len() as f32 * tab_w;
+        let tab_scroll_right = if needs_scroll {
+            Rect::new(
+                flip(tabs_end_logical + (2.0 * s).round(), scroll_btn_w),
+                (8.0 * s).round(),
+                scroll_btn_w,
+                new_btn_h,
+            )
+        } else {
+            Rect::default()
+        };
+        let new_logical_x = if needs_scroll {
+            tabs_end_logical + scroll_btn_w + (6.0 * s).round()
+        } else {
+            tabs_end_logical + (4.0 * s).round()
+        };
+        let max_new_logical = (wf - cap_w * 3.0 - new_btn_w - (4.0 * s).round()).max(0.0);
+        let new_x = flip(new_logical_x.min(max_new_logical), new_btn_w);
+        let new_tab_rect = if focus_mode || new_logical_x > wf - cap_w * 3.0 - (12.0 * s) {
             Rect::default()
         } else {
             Rect::new(new_x, (8.0 * s).round(), new_btn_w, new_btn_h)
@@ -265,7 +318,7 @@ impl ChromeLayout {
             Rect::default()
         };
 
-        // Status bar segments (exact Windows 11 Notepad layout)
+        // Status bar segments (exact Windows 11 Notepad layout, responsive to narrow widths)
         let mut status_lncol = Rect::default();
         let mut status_chars = Rect::default();
         let mut status_zoom = Rect::default();
@@ -280,8 +333,6 @@ impl ChromeLayout {
             let ch_w = ((status.chars.chars().count().max(10) as f32 * 6.6 + 24.0) * s)
                 .round()
                 .max(100.0 * s);
-            status_lncol = Rect::new(flip(12.0 * s, ln_w), sy, ln_w, status_h);
-            status_chars = Rect::new(flip(12.0 * s + ln_w, ch_w), sy, ch_w, status_h);
 
             let enc_w = ((status.encoding.chars().count().max(6) as f32 * 6.8 + 24.0) * s)
                 .round()
@@ -290,17 +341,35 @@ impl ChromeLayout {
                 .round()
                 .max(118.0 * s);
             let zoom_w = (58.0 * s).round();
+
+            let mut left_used = (10.0 * s).round();
+            if left_used + ln_w <= wf - 10.0 * s {
+                status_lncol = Rect::new(flip(left_used, ln_w), sy, ln_w, status_h);
+                left_used += ln_w;
+            }
+
             let mut right_cursor = wf - (8.0 * s).round();
-            right_cursor -= enc_w;
-            status_enc = Rect::new(flip(right_cursor, enc_w), sy, enc_w, status_h);
-            right_cursor -= eol_w;
-            status_eol = Rect::new(flip(right_cursor, eol_w), sy, eol_w, status_h);
-            right_cursor -= zoom_w;
-            status_zoom = Rect::new(flip(right_cursor, zoom_w), sy, zoom_w, status_h);
+            if right_cursor - enc_w >= left_used + 8.0 * s {
+                right_cursor -= enc_w;
+                status_enc = Rect::new(flip(right_cursor, enc_w), sy, enc_w, status_h);
+            }
+            if right_cursor - eol_w >= left_used + 8.0 * s {
+                right_cursor -= eol_w;
+                status_eol = Rect::new(flip(right_cursor, eol_w), sy, eol_w, status_h);
+            }
+            if right_cursor - zoom_w >= left_used + 8.0 * s {
+                right_cursor -= zoom_w;
+                status_zoom = Rect::new(flip(right_cursor, zoom_w), sy, zoom_w, status_h);
+            }
             if let Some(mode) = &status.mode_badge {
                 let mode_w = ((mode.chars().count().max(4) as f32 * 6.8 + 22.0) * s).round();
-                right_cursor -= mode_w;
-                status_mode = Rect::new(flip(right_cursor, mode_w), sy, mode_w, status_h);
+                if right_cursor - mode_w >= left_used + 8.0 * s {
+                    right_cursor -= mode_w;
+                    status_mode = Rect::new(flip(right_cursor, mode_w), sy, mode_w, status_h);
+                }
+            }
+            if left_used + ch_w <= right_cursor - 8.0 * s {
+                status_chars = Rect::new(flip(left_used, ch_w), sy, ch_w, status_h);
             }
         }
 
@@ -312,7 +381,8 @@ impl ChromeLayout {
             0.0
         };
         let editor_h = (editor_bottom - editor_top - h_bar).max(0.0);
-        let show_v = !settings_open && scroll.total_lines > scroll.visible_lines.max(1);
+        let show_v = !settings_open
+            && (scroll.force_show_v || scroll.total_lines > scroll.visible_lines.max(1));
         let vscroll_track = if show_v {
             let vx = if rtl { 0.0 } else { wf - sb_w };
             Rect::new(vx, editor_top, sb_w, editor_h)
@@ -354,8 +424,10 @@ impl ChromeLayout {
             Rect::default()
         };
 
-        let ed_x = if rtl && show_v { sb_w } else { 0.0 };
-        let ed_w = (wf - if show_v { sb_w } else { 0.0 }).max(0.0);
+        // Reserve the scrollbar gutter so finding wrapped overflow during the
+        // first paint cannot change the wrap width on the next paint.
+        let ed_x = if rtl { sb_w } else { 0.0 };
+        let ed_w = (wf - sb_w).max(0.0);
         let editor_rect = Rect::new(ed_x, editor_top, ed_w, editor_h);
 
         Self {
@@ -371,6 +443,10 @@ impl ChromeLayout {
             editor_bottom,
             editor_rect,
             icon_rect,
+            tab_scroll_left,
+            tab_scroll_right,
+            tab_start_idx: start_idx,
+            tab_visible_slots: visible_slots,
             tab_rects,
             new_tab_rect,
             min_rect,
@@ -402,7 +478,13 @@ impl ChromeLayout {
             if self.min_rect.contains(px, py) {
                 return HitTarget::CaptionMin;
             }
-            if self.new_tab_rect.contains(px, py) {
+            if self.tab_scroll_left.w > 0.0 && self.tab_scroll_left.contains(px, py) {
+                return HitTarget::TabScrollLeft;
+            }
+            if self.tab_scroll_right.w > 0.0 && self.tab_scroll_right.contains(px, py) {
+                return HitTarget::TabScrollRight;
+            }
+            if self.new_tab_rect.w > 0.0 && self.new_tab_rect.contains(px, py) {
                 return HitTarget::NewTab;
             }
             for &(idx, tr, cr) in &self.tab_rects {
@@ -474,7 +556,10 @@ pub struct UiFonts {
     pub heading: IDWriteTextFormat,
     pub card_title: IDWriteTextFormat,
     pub body: IDWriteTextFormat,
+    pub body_wrap: IDWriteTextFormat,
+    pub body_ltr: IDWriteTextFormat,
     pub small: IDWriteTextFormat,
+    pub small_ltr: IDWriteTextFormat,
 }
 
 impl UiFonts {
@@ -561,12 +646,49 @@ impl UiFonts {
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
             )?,
+            body_wrap: {
+                let fmt = make(
+                    13.0,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    false,
+                )?;
+                unsafe {
+                    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                }
+                fmt
+            },
+            body_ltr: {
+                let fmt = make(
+                    13.0,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                )?;
+                unsafe {
+                    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+                }
+                fmt
+            },
             small: make(
                 12.0,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 true,
             )?,
+            small_ltr: {
+                let fmt = make(
+                    12.0,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    false,
+                )?;
+                unsafe {
+                    let _ = fmt.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+                }
+                fmt
+            },
         })
     }
 
@@ -736,8 +858,9 @@ pub fn paint_top_chrome(
             let tab_hovered =
                 hover == HitTarget::Tab(tab_idx) || hover == HitTarget::TabClose(tab_idx);
             let close_hovered = hover == HitTarget::TabClose(tab_idx);
+            let show_active_surface = tab.active && !settings_open;
 
-            if tab.active {
+            if show_active_surface {
                 draw_win11_active_tab(d2, rt, tr, rad, &br_bar, &br_border, s)?;
             } else {
                 if tab_hovered {
@@ -750,11 +873,12 @@ pub fn paint_top_chrome(
                     rt.FillRoundedRectangle(&pill.rounded(5.0 * s), &br_title_hover);
                 }
                 // Subtle separator after inactive tab if next tab is not active/hovered
-                let next_active = layout
-                    .tab_rects
-                    .get(slot_idx + 1)
-                    .and_then(|(ni, _, _)| tabs.iter().find(|t| t.index == *ni))
-                    .is_some_and(|t| t.active);
+                let next_active = !settings_open
+                    && layout
+                        .tab_rects
+                        .get(slot_idx + 1)
+                        .and_then(|(ni, _, _)| tabs.iter().find(|t| t.index == *ni))
+                        .is_some_and(|t| t.active);
                 let next_hovered = layout
                     .tab_rects
                     .get(slot_idx + 1)
@@ -848,6 +972,76 @@ pub fn paint_top_chrome(
                     None,
                 );
             }
+        }
+
+        // 3b. Overflow tab scroll chevrons (< and >) when many tabs are open
+        let br_dis = rt.CreateSolidColorBrush(&d2d_color(pal.fg_disabled), None)?;
+        let can_scroll_prev = layout.tab_start_idx > 0;
+        let can_scroll_next = layout.tab_start_idx + layout.tab_visible_slots < tabs.len();
+        for (rect, target, enabled, logical_right) in [
+            (
+                layout.tab_scroll_left,
+                HitTarget::TabScrollLeft,
+                can_scroll_prev,
+                false,
+            ),
+            (
+                layout.tab_scroll_right,
+                HitTarget::TabScrollRight,
+                can_scroll_next,
+                true,
+            ),
+        ] {
+            if rect.w <= 0.0 {
+                continue;
+            }
+            if enabled {
+                if pressed == target {
+                    rt.FillRoundedRectangle(&rect.rounded(4.0 * s), &br_pressed);
+                } else if hover == target {
+                    rt.FillRoundedRectangle(&rect.rounded(4.0 * s), &br_title_hover);
+                }
+            }
+            let cx = rect.x + rect.w * 0.5;
+            let cy = rect.y + rect.h * 0.5;
+            let dir = if logical_right ^ layout.rtl {
+                1.0
+            } else {
+                -1.0
+            };
+            let cbr = if !enabled {
+                &br_dis
+            } else if window_active {
+                &br_fg
+            } else {
+                &br_muted
+            };
+            rt.DrawLine(
+                Vector2 {
+                    X: cx - dir * 2.5 * s,
+                    Y: cy - 4.0 * s,
+                },
+                Vector2 {
+                    X: cx + dir * 2.0 * s,
+                    Y: cy,
+                },
+                cbr,
+                1.25 * s,
+                None,
+            );
+            rt.DrawLine(
+                Vector2 {
+                    X: cx + dir * 2.0 * s,
+                    Y: cy,
+                },
+                Vector2 {
+                    X: cx - dir * 2.5 * s,
+                    Y: cy + 4.0 * s,
+                },
+                cbr,
+                1.25 * s,
+                None,
+            );
         }
 
         // 4. "+" New Tab button
@@ -1051,7 +1245,7 @@ fn draw_win11_active_tab(
         let left = tr.x;
         let right = tr.x + tr.w;
         let top = tr.y;
-        let bot = tr.y + tr.h;
+        let bot = tr.y + tr.h + 1.0;
 
         sink.BeginFigure(
             Vector2 {
@@ -1134,20 +1328,58 @@ fn draw_win11_active_tab(
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
         rt.FillGeometry(&geo, fill, None);
-        // Subtle top highlight border on active tab
-        rt.DrawLine(
+
+        // Crisp continuous top + side outline along active tab curve
+        let outline = d2.CreatePathGeometry()?;
+        let osink = outline.Open()?;
+        osink.BeginFigure(
             Vector2 {
+                X: left + 0.5,
+                Y: bot - fillet,
+            },
+            D2D1_FIGURE_BEGIN_HOLLOW,
+        );
+        osink.AddLine(Vector2 {
+            X: left + 0.5,
+            Y: top + rad,
+        });
+        osink.AddArc(&D2D1_ARC_SEGMENT {
+            point: Vector2 {
                 X: left + rad,
                 Y: top + 0.5,
             },
-            Vector2 {
-                X: right - rad,
-                Y: top + 0.5,
+            size: D2D_SIZE_F {
+                width: rad,
+                height: rad,
             },
-            border,
-            1.0,
-            None,
-        );
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+        osink.AddLine(Vector2 {
+            X: right - rad,
+            Y: top + 0.5,
+        });
+        osink.AddArc(&D2D1_ARC_SEGMENT {
+            point: Vector2 {
+                X: right - 0.5,
+                Y: top + rad,
+            },
+            size: D2D_SIZE_F {
+                width: rad,
+                height: rad,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+        osink.AddLine(Vector2 {
+            X: right - 0.5,
+            Y: bot - fillet,
+        });
+        osink.EndFigure(D2D1_FIGURE_END_OPEN);
+        osink.Close()?;
+        rt.DrawGeometry(&outline, border, 1.0, None);
         Ok(())
     }
 }
@@ -1281,11 +1513,13 @@ pub fn paint_status_bar(
             Some(HitTarget::StatusLnCol),
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
-        draw_div(if layout.rtl {
-            layout.status_lncol.x
-        } else {
-            layout.status_lncol.x + layout.status_lncol.w
-        });
+        if layout.status_lncol.w > 0.0 && layout.status_chars.w > 0.0 {
+            draw_div(if layout.rtl {
+                layout.status_lncol.x
+            } else {
+                layout.status_lncol.x + layout.status_lncol.w
+            });
+        }
         draw_seg(
             layout.status_chars,
             &status.chars,
@@ -1294,13 +1528,36 @@ pub fn paint_status_bar(
         );
 
         if let Some(notice) = &status.notice {
-            let left_end = layout.status_chars.x + layout.status_chars.w + 8.0 * s;
-            let right_start = if layout.status_mode.w > 0.0 {
-                layout.status_mode.x
+            let (left_end, right_start) = if layout.rtl {
+                let l_anchor = if layout.status_mode.w > 0.0 {
+                    layout.status_mode.x + layout.status_mode.w
+                } else if layout.status_zoom.w > 0.0 {
+                    layout.status_zoom.x + layout.status_zoom.w
+                } else {
+                    layout.status_enc.x + layout.status_enc.w
+                };
+                let r_anchor = if layout.status_chars.w > 0.0 {
+                    layout.status_chars.x
+                } else {
+                    layout.status_lncol.x
+                };
+                (l_anchor + 8.0 * s, r_anchor - 8.0 * s)
             } else {
-                layout.status_zoom.x
-            } - 8.0 * s;
-            if !layout.rtl && right_start > left_end + 40.0 * s {
+                let l_anchor = if layout.status_chars.w > 0.0 {
+                    layout.status_chars.x + layout.status_chars.w
+                } else {
+                    layout.status_lncol.x + layout.status_lncol.w
+                };
+                let r_anchor = if layout.status_mode.w > 0.0 {
+                    layout.status_mode.x
+                } else if layout.status_zoom.w > 0.0 {
+                    layout.status_zoom.x
+                } else {
+                    layout.status_enc.x
+                };
+                (l_anchor + 8.0 * s, r_anchor - 8.0 * s)
+            };
+            if right_start > left_end + 48.0 * s {
                 draw_text(
                     rt,
                     notice,
@@ -1316,7 +1573,9 @@ pub fn paint_status_bar(
             }
         }
 
-        if let Some(mode) = &status.mode_badge {
+        if let Some(mode) = &status.mode_badge
+            && layout.status_mode.w > 0.0
+        {
             draw_seg(
                 layout.status_mode,
                 mode,
@@ -1330,34 +1589,44 @@ pub fn paint_status_bar(
             });
         }
 
-        draw_seg(
-            layout.status_zoom,
-            &status.zoom,
-            Some(HitTarget::StatusZoom),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        );
-        draw_div(if layout.rtl {
-            layout.status_zoom.x
-        } else {
-            layout.status_zoom.x + layout.status_zoom.w
-        });
-        draw_seg(
-            layout.status_eol,
-            &status.line_ending,
-            Some(HitTarget::StatusLineEnding),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        );
-        draw_div(if layout.rtl {
-            layout.status_eol.x
-        } else {
-            layout.status_eol.x + layout.status_eol.w
-        });
-        draw_seg(
-            layout.status_enc,
-            &status.encoding,
-            Some(HitTarget::StatusEncoding),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-        );
+        if layout.status_zoom.w > 0.0 {
+            draw_seg(
+                layout.status_zoom,
+                &status.zoom,
+                Some(HitTarget::StatusZoom),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+            if layout.status_eol.w > 0.0 || layout.status_enc.w > 0.0 {
+                draw_div(if layout.rtl {
+                    layout.status_zoom.x
+                } else {
+                    layout.status_zoom.x + layout.status_zoom.w
+                });
+            }
+        }
+        if layout.status_eol.w > 0.0 {
+            draw_seg(
+                layout.status_eol,
+                &status.line_ending,
+                Some(HitTarget::StatusLineEnding),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+            if layout.status_enc.w > 0.0 {
+                draw_div(if layout.rtl {
+                    layout.status_eol.x
+                } else {
+                    layout.status_eol.x + layout.status_eol.w
+                });
+            }
+        }
+        if layout.status_enc.w > 0.0 {
+            draw_seg(
+                layout.status_enc,
+                &status.encoding,
+                Some(HitTarget::StatusEncoding),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+        }
         Ok(())
     }
 }

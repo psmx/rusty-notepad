@@ -61,7 +61,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
                 t.id,
                 SelectionSet { primary: t.sel },
                 LineIndex(t.top),
-                0,
+                t.scroll_x.round() as i32,
             )?;
             snap.paragraph_dir = t.direction;
             snap.doc_mode = if let Some(l) = &t.language {
@@ -73,14 +73,18 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
             };
             tabs.push(snap);
         }
+        let (wx, wy, ww, wh, wmax) = self
+            .window_placement
+            .get()
+            .unwrap_or((0, 0, 1120, 740, false));
         let next = SessionSnapshot {
             schema_version: 1,
             windows: vec![SessionWindowSnapshot {
-                x: 0,
-                y: 0,
-                width: 1050,
-                height: 720,
-                maximized: false,
+                x: wx,
+                y: wy,
+                width: ww,
+                height: wh,
+                maximized: wmax,
                 active_tab: self.active,
                 tabs,
             }],
@@ -130,6 +134,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
                 let mut tab = Tab::new(m.id, view.paragraph_dir);
                 tab.sel = view.selection.primary;
                 tab.top = view.scroll_line.0;
+                tab.scroll_x = view.scroll_x_px.max(0) as f32;
                 match view.doc_mode {
                     DocumentMode::Code(lang) => tab.language = Some(lang),
                     DocumentMode::Markdown => tab.markdown = true,
@@ -147,6 +152,15 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
         }
         self.active = window.active_tab;
         self.tabs = restored;
+        if window.width >= 320 && window.height >= 200 {
+            self.window_placement.set(Some((
+                window.x,
+                window.y,
+                window.width,
+                window.height,
+                window.maximized,
+            )));
+        }
         *self.saved_session.borrow_mut() = Some(session);
         Ok(self.tabs.len())
     }

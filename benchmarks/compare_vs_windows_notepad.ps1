@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Reproducible, alternating head-to-head benchmark comparing Rusty Notepad v1.0.0
+    Reproducible, alternating head-to-head benchmark comparing Rusty Notepad v1.1.0
     against the installed Windows 11 Notepad (Microsoft.WindowsNotepad) on the same PC.
     Measures disk footprint, startup-to-visible-window latency, process count, idle RAM,
     and 10 MiB / 50 MiB file open latency & RAM. Never touches pre-existing user windows.
@@ -74,10 +74,15 @@ function P95($arr) {
 }
 
 function Measure-Rusty($filePath) {
-    $args = @('--new-window', '--lang=en-US', '--profile-dir', $ProfDir)
-    if ($filePath) { $args += $filePath }
+    $args = @('--new-window', '--lang=en-US', '--profile-dir', "`"$ProfDir`"")
+    if ($filePath) { $args += "`"$filePath`"" }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $RustyExe
+    $psi.Arguments = ($args -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.EnvironmentVariables['RUSTY_DISABLE_UPDATES'] = '1'
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process -FilePath $RustyExe -ArgumentList $args -PassThru
+    $p = [System.Diagnostics.Process]::Start($psi)
     try {
         $readyMs = $null
         while ($sw.ElapsedMilliseconds -lt 20000) {
@@ -186,6 +191,7 @@ $os = (Get-CimInstance Win32_OperatingSystem)
 
 $summary = [ordered]@{
     timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
+    rusty_version = '1.1.0'
     hardware = [ordered]@{
         os = "$($os.Caption) ($($os.Version))"
         cpu = $cpu

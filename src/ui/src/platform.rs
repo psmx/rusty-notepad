@@ -182,6 +182,9 @@ pub fn copy(owner: HWND, text: &str) -> Result<()> {
         Ok(())
     }
 }
+pub fn clipboard_has_text() -> bool {
+    unsafe { IsClipboardFormatAvailable(UNICODE).is_ok() }
+}
 pub fn paste(owner: HWND) -> Result<String> {
     unsafe {
         if IsClipboardFormatAvailable(UNICODE).is_err() {

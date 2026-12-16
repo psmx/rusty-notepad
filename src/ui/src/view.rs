@@ -68,7 +68,14 @@ pub struct View {
     pub blink: bool,
     pub scroll_x: f32,
     pub max_row_width: f32,
-    scroll_y: f32,
+    pub scroll_y: f32,
+    pub byte_scroll: Option<(u32, u32, u32)>,
+    pub content_overflows_v: bool,
+    pub page_rows: u32,
+    pub horizontal_base: f32,
+    pub advance: f32,
+    pub md_content_height: f32,
+    last_text_left: f32,
     doc: Option<DocumentId>,
     pub visible: u32,
     painted_frame: bool,
@@ -102,6 +109,13 @@ impl View {
                 scroll_x: 0.0,
                 max_row_width: 0.0,
                 scroll_y: 0.0,
+                byte_scroll: None,
+                content_overflows_v: false,
+                page_rows: 1,
+                horizontal_base: 0.,
+                advance: 8.,
+                md_content_height: 0.0,
+                last_text_left: 16.0,
                 doc: None,
                 visible: 1,
                 painted_frame: false,
@@ -195,12 +209,100 @@ impl View {
         Some(s.clamp_to_valid_caret(b, bias))
     }
 
+    pub fn caret_content_x(&self) -> Option<f32> {
+        self.caret
+            .map(|(cx, _, _)| (cx as f32 - self.last_text_left + self.scroll_x).max(0.0))
+    }
+
+    pub fn pos_content_x(
+        &mut self,
+        s: &impl DocumentSnapshotReader,
+        p: LineUtf16Pos,
+    ) -> Option<f32> {
+        if let Some(cx) = self.caret_content_x() {
+            return Some(cx);
+        }
+        let style = self.style.clone()?;
+        let row_ref = if let Some(r) = self.rows.get(&p.line.0)
+            && r.valid == s.revision()
+            && r.slice.doc_id == s.id()
+        {
+            None
+        } else {
+            let slice = s.line_viewport_slice(p.line, 0, MAX_LAYOUT_SLICE_BYTES)?;
+            Some(self.create_row(slice, &style).ok()?)
+        };
+        let row = row_ref.as_ref().or_else(|| self.rows.get(&p.line.0))?;
+        let base = row.slice.slice_utf16_start;
+        let len = row.slice.utf16_text.len() as u32;
+        let c = p.col.0.saturating_sub(base).min(len);
+        let (mut x, mut y, mut hit) = (0.0f32, 0.0f32, DWRITE_HIT_TEST_METRICS::default());
+        unsafe {
+            row.layout
+                .HitTestTextPosition(c, false, &mut x, &mut y, &mut hit)
+                .ok()?;
+        }
+        Some(x.max(0.0))
+    }
+
+    pub fn hit_line_at_x(
+        &mut self,
+        s: &impl DocumentSnapshotReader,
+        line: u32,
+        content_x: f32,
+        from_bottom: bool,
+    ) -> Option<ByteOffset> {
+        let style = self.style.clone()?;
+        let row_ref = if let Some(r) = self.rows.get(&line)
+            && r.valid == s.revision()
+            && r.slice.doc_id == s.id()
+        {
+            None
+        } else {
+            let slice = s.line_viewport_slice(LineIndex(line), 0, MAX_LAYOUT_SLICE_BYTES)?;
+            Some(self.create_row(slice, &style).ok()?)
+        };
+        let row = row_ref.as_ref().or_else(|| self.rows.get(&line))?;
+        let y = if from_bottom {
+            (row.height - 2.0).max(0.0)
+        } else {
+            1.0
+        };
+        let (mut trail, mut inside, mut hit) = (
+            BOOL::default(),
+            BOOL::default(),
+            DWRITE_HIT_TEST_METRICS::default(),
+        );
+        unsafe {
+            row.layout
+                .HitTestPoint(content_x, y, &mut trail, &mut inside, &mut hit)
+                .ok()?;
+        }
+        let col = row.slice.slice_utf16_start
+            + hit.textPosition
+            + if trail.as_bool() { hit.length } else { 0 };
+        let bias = if trail.as_bool() {
+            MoveBias::Forward
+        } else {
+            MoveBias::Backward
+        };
+        let b = s.line_utf16_to_byte_biased(
+            LineUtf16Pos {
+                line: row.slice.line,
+                col: LineUtf16Col(col),
+            },
+            bias,
+        )?;
+        Some(s.clamp_to_valid_caret(b, bias))
+    }
+
     pub fn adjacent(
         &mut self,
         s: &impl DocumentSnapshotReader,
         p: LineUtf16Pos,
         dx: i32,
         dy: i32,
+        preferred_x: Option<f32>,
     ) -> Option<ByteOffset> {
         let r = self.rows.get_mut(&p.line.0)?;
         if r.valid != s.revision() || r.slice.doc_id != s.id() {
@@ -246,6 +348,7 @@ impl View {
             }
             next
         } else {
+            let aim_x = preferred_x.unwrap_or(here.x);
             let line = stops
                 .iter()
                 .filter(|v| (v.y - here.y) * dy as f32 > 0.)
@@ -254,7 +357,7 @@ impl View {
             stops
                 .iter()
                 .filter(|v| v.y == line)
-                .min_by(|a, b| (a.x - here.x).abs().total_cmp(&(b.x - here.x).abs()))?
+                .min_by(|a, b| (a.x - aim_x).abs().total_cmp(&(b.x - aim_x).abs()))?
         };
         let bias = if dest.col > local {
             MoveBias::Forward
@@ -311,6 +414,84 @@ impl View {
         }
     }
 
+    // Move by DirectWrite display rows, keeping only a bounded window of the
+    // logical line. Looking behind the anchor also works across slice boundaries.
+    pub fn step_rows(
+        &mut self,
+        s: &impl DocumentSnapshotReader,
+        mut line: u32,
+        mut col: u32,
+        delta: i32,
+    ) -> Option<(u32, u32)> {
+        let style = self.style.clone()?;
+        let back = delta < 0;
+        let mut left = delta.unsigned_abs();
+        while left > 0 {
+            if back && col == 0 {
+                if line == 0 {
+                    break;
+                }
+                line -= 1;
+                col = s
+                    .byte_to_line_utf16(s.line_byte_range(LineIndex(line))?.end)?
+                    .col
+                    .0;
+                if col == 0 {
+                    left -= 1;
+                    continue;
+                }
+            }
+            let from = if back { col.saturating_sub(4096) } else { col };
+            let slice = s.line_viewport_slice(LineIndex(line), from, MAX_LAYOUT_SLICE_BYTES)?;
+            let start = slice.slice_utf16_start;
+            let more = slice.slice_byte_end < s.line_byte_range(LineIndex(line))?.end;
+            let row = self.create_row(slice, &style).ok()?;
+            let mut count = 0;
+            let mut metrics = vec![DWRITE_LINE_METRICS::default(); row.slice.utf16_text.len() + 1];
+            unsafe {
+                row.layout
+                    .GetLineMetrics(Some(&mut metrics), &mut count)
+                    .ok()?;
+            }
+            let mut at = start;
+            let mut starts = Vec::new();
+            for m in &metrics[..count as usize] {
+                starts.push(at);
+                at += m.length;
+            }
+            if back {
+                starts.retain(|&v| v < col);
+                let n = starts.len().min(left as usize);
+                if n == 0 {
+                    break;
+                }
+                col = starts[starts.len() - n];
+                left -= n as u32;
+            } else if let Some(&v) = starts.get(left as usize) {
+                col = v;
+                break;
+            } else if more && at > col {
+                // Re-layout the last partial row with the next slice.
+                let last = *starts.last()?;
+                if last > col {
+                    col = last;
+                    left -= count - 1;
+                } else {
+                    col = at;
+                    left -= 1;
+                }
+            } else if line + 1 < s.line_count() {
+                line += 1;
+                col = 0;
+                left -= count.max(1);
+            } else {
+                col = *starts.last()?;
+                break;
+            }
+        }
+        Some((line, col))
+    }
+
     fn configure(&mut self, style: Style) -> Result<()> {
         if self.style.as_ref() == Some(&style) {
             return Ok(());
@@ -353,10 +534,12 @@ impl View {
             self.gutter_font = Some(gf);
         }
         self.painted_frame = false;
+        let wrap_turned_on = style.wrap && !self.style.as_ref().is_some_and(|s| s.wrap);
         self.style = Some(style);
         self.rows.clear();
-        self.scroll_x = 0.;
-        self.scroll_y = 0.;
+        if wrap_turned_on {
+            self.scroll_x = 0.;
+        }
         Ok(())
     }
 
@@ -368,6 +551,18 @@ impl View {
         s: &impl DocumentSnapshotReader,
         tab: &mut Tab,
         cfg: &AppSettings,
+    ) -> Result<()> {
+        self.paint_editor_pass(rt, area, s, tab, cfg, 0)
+    }
+
+    fn paint_editor_pass(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        area: &EditorArea<'_>,
+        s: &impl DocumentSnapshotReader,
+        tab: &mut Tab,
+        cfg: &AppSettings,
+        pass: u8,
     ) -> Result<()> {
         if area.rect.w <= 1.0 || area.rect.h <= 1.0 {
             return Ok(());
@@ -382,6 +577,7 @@ impl View {
             0.0
         };
         let text_left = area.rect.x + gutter_w + pad_x;
+        self.last_text_left = text_left;
         let width = ((area.rect.w - gutter_w - pad_x * 2.0) as i32).max(1);
         let style = Style {
             a: cfg.appearance.clone(),
@@ -394,46 +590,89 @@ impl View {
         if self.doc != Some(s.id()) {
             self.doc = Some(s.id());
             self.rows.clear();
-            self.scroll_x = 0.;
-            self.scroll_y = 0.;
+            self.scroll_x = if style.wrap { 0.0 } else { tab.scroll_x };
+            self.scroll_y = if style.wrap { tab.scroll_y } else { 0.0 };
         }
         let pos = s.byte_to_line_utf16(tab.sel.active).unwrap_or_default();
         let anchor = s.byte_to_line_utf16(tab.sel.anchor).unwrap_or(pos);
         let active = pos.line.0;
+        if !self.painted_frame && self.visible <= 1 {
+            let approx_line_h =
+                (cfg.appearance.font_size_pt * area.dpi.max(96) as f32 / 72.0 * 1.35).max(14.0);
+            self.visible = ((area.rect.h - pad_y * 2.0) / approx_line_h)
+                .floor()
+                .max(1.0) as u32;
+        }
+        const SLICE_STEP: u32 = 4096;
         if self.reveal {
-            if active < tab.top || active >= tab.top + self.visible.max(1) {
-                tab.top = active.saturating_sub(self.visible.saturating_sub(1) / 2);
-                if tab.top > active {
-                    tab.top = active;
+            if active < tab.top {
+                tab.top = active;
+                if style.wrap {
+                    tab.offset = 0;
+                    self.scroll_y = 0.;
+                }
+            } else if active >= tab.top + self.visible.max(1) {
+                if style.wrap {
+                    tab.offset = 0;
+                    self.scroll_y = 0.;
+                }
+                if active == tab.top + self.visible.max(1) {
+                    tab.top = tab.top.saturating_add(1);
+                } else {
+                    tab.top = active.saturating_sub(self.visible.saturating_sub(1) / 2);
+                    if tab.top > active {
+                        tab.top = active;
+                    }
                 }
             }
-            if pos.col.0 < tab.offset
-                || pos.col.0.saturating_sub(tab.offset) >= 768
-                || pos.col.0 < 768 && tab.offset != 0
+            if style.wrap && active != tab.top && pos.col.0 >= SLICE_STEP {
+                tab.top = active;
+                tab.offset = 0;
+                self.scroll_y = 0.;
+            }
+            if (!style.wrap || active == tab.top)
+                && (pos.col.0 < tab.offset
+                    || pos.col.0.saturating_sub(tab.offset) >= SLICE_STEP
+                    || pos.col.0 == 0 && tab.offset != 0)
             {
-                tab.offset = if pos.col.0 < 768 {
+                tab.offset = if pos.col.0 < SLICE_STEP {
                     0
                 } else {
-                    pos.col.0.saturating_sub(128)
+                    pos.col.0.saturating_sub(256)
                 };
                 self.scroll_x = 0.;
                 self.scroll_y = 0.;
             }
         }
         tab.top = tab.top.min(s.line_count().saturating_sub(1));
+        if !style.wrap {
+            self.scroll_y = 0.;
+        }
         if tab.offset == 0 && pos.col.0 == 0 && self.reveal {
             self.scroll_y = 0.;
             self.scroll_x = 0.;
         }
+        if style.wrap
+            && self.reveal
+            && active == tab.top
+            && self.scroll_y > 0.
+            && pos.col.0 == tab.offset
+        {
+            self.scroll_y = 0.;
+        }
         let mut previous = std::mem::take(&mut self.rows);
         let top_y = area.rect.y + pad_y;
         let bot_y = area.rect.y + area.rect.h;
-        let mut y = top_y;
+        let viewport = (bot_y - top_y).max(1.0);
+        let mut y = top_y - self.scroll_y;
         let mut line = tab.top;
+        let mut caret_local: Option<(f32, f32, f32)> = None;
         self.caret = None;
         self.max_row_width = width as f32;
-        let mut highlights = Vec::new();
-        let mut find_boxes = Vec::new();
+        // Highlights and find boxes store row-local X so final scroll_x keeps them pixel-locked!
+        let mut highlights: Vec<(f32, f32, f32, f32)> = Vec::new();
+        let mut find_boxes: Vec<((f32, f32, f32, f32), bool)> = Vec::new();
+        let mut laid_heights: Vec<(u32, f32)> = Vec::new();
         let (lo, hi) = if tab.sel.active < tab.sel.anchor {
             (pos, anchor)
         } else {
@@ -441,7 +680,11 @@ impl View {
         };
 
         while y < bot_y && line < s.line_count() {
-            let offset = if line == active { tab.offset } else { 0 };
+            let offset = if !style.wrap || line == tab.top {
+                tab.offset
+            } else {
+                0
+            };
             let mut old = previous
                 .remove(&line)
                 .filter(|r| r.slice.slice_utf16_start == offset);
@@ -455,15 +698,9 @@ impl View {
             let mut row = if old.as_ref().is_some_and(|r| r.valid == s.revision()) {
                 old.take().unwrap()
             } else {
-                let Some(slice) = s.line_viewport_slice(
-                    LineIndex(line),
-                    offset,
-                    if width <= 2200 {
-                        4096
-                    } else {
-                        MAX_LAYOUT_SLICE_BYTES
-                    },
-                ) else {
+                let Some(slice) =
+                    s.line_viewport_slice(LineIndex(line), offset, MAX_LAYOUT_SLICE_BYTES)
+                else {
                     return Err(windows::core::Error::from_hresult(E_FAIL));
                 };
                 if let Some(mut r) = old.filter(|r| r.slice.utf16_text == slice.utf16_text) {
@@ -474,11 +711,35 @@ impl View {
                     self.create_row(slice, &style)?
                 }
             };
-            self.max_row_width = self.max_row_width.max(row.width + 48.0 * scale);
+            self.max_row_width = self
+                .max_row_width
+                .max(row.width + gutter_w + 2. * pad_x + 4.);
             let base = row.slice.slice_utf16_start;
             let length = row.slice.utf16_text.len() as u32;
 
-            if line == active {
+            if !style.wrap
+                && row.slice.is_truncated_line
+                && length > 0
+                && let Some(end) = s
+                    .line_byte_range(LineIndex(line))
+                    .and_then(|r| s.byte_to_line_utf16(r.end))
+            {
+                if offset == 0 {
+                    self.advance = (row.width / length as f32).max(1.);
+                }
+                self.max_row_width = self
+                    .max_row_width
+                    .max(end.col.0 as f32 * self.advance + gutter_w + 2. * pad_x + 16.);
+            }
+            if line == tab.top && style.wrap {
+                // Clamp sub-line vertical offset to the actual height of the top line.
+                let max_sy = (row.height - viewport).max(0.0);
+                if self.scroll_y > max_sy {
+                    self.scroll_y = max_sy;
+                    y = top_y - self.scroll_y;
+                }
+            }
+            if line == active && (base..=base + length).contains(&pos.col.0) {
                 let c = pos.col.0.saturating_sub(base).min(length);
                 let (mut x, mut cy, mut hit) = (0., 0., DWRITE_HIT_TEST_METRICS::default());
                 unsafe {
@@ -487,7 +748,6 @@ impl View {
                 }
                 let h = hit.height.max(1.);
                 if self.reveal {
-                    let viewport = (area.rect.h - pad_y * 2.0).max(1.0);
                     let span = (width as f32 - 4.0).max(0.0);
                     self.scroll_x = if style.wrap {
                         0.0
@@ -498,27 +758,57 @@ impl View {
                     } else {
                         self.scroll_x
                     };
-                    self.scroll_y = self.scroll_y.clamp(cy - (viewport - h).max(0.0), cy);
-                    if y + cy - self.scroll_y + h > bot_y && line != tab.top {
-                        tab.top = line;
+                    if line == tab.top {
+                        let min_sy = (cy + h - viewport).max(0.0);
+                        let new_sy = self.scroll_y.clamp(min_sy, cy);
+                        if (new_sy - self.scroll_y).abs() > 0.5 {
+                            self.scroll_y = new_sy;
+                            y = top_y - self.scroll_y;
+                        }
+                    } else if y + cy + h > bot_y && pass < 2 {
+                        // Smoothly scroll top_line just enough to reveal the active caret without jumping to top!
+                        let need = (y + cy + h) - bot_y;
+                        let mut freed = 0.0f32;
+                        let mut new_top = tab.top;
+                        for &(prev_line, prev_h) in &laid_heights {
+                            new_top = prev_line + 1;
+                            freed += prev_h;
+                            if freed >= need {
+                                break;
+                            }
+                        }
+                        tab.top = new_top.min(active);
+                        if style.wrap {
+                            tab.offset = if tab.top == active { base } else { 0 };
+                            self.scroll_y = 0.0;
+                        }
                         self.rows.clear();
                         self.rows.insert(line, row);
-                        return self.paint_editor(rt, area, s, tab, cfg);
+                        return self.paint_editor_pass(rt, area, s, tab, cfg, pass + 1);
                     }
                 }
-                y -= self.scroll_y;
-                self.caret = Some((
-                    (text_left + x - self.scroll_x) as i32,
-                    (y + cy) as i32,
-                    h.ceil() as i32,
-                ));
+                caret_local = Some((x, y + cy, h));
+            }
+            if line == tab.top {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                unsafe {
+                    row.layout.GetMetrics(&mut metrics)?;
+                }
+                let height = row.height / metrics.lineCount.max(1) as f32;
+                self.page_rows = (((bot_y - top_y) / height) as u32).saturating_sub(1).max(1);
             }
             row.y = y;
             row.x = text_left - self.scroll_x;
+            laid_heights.push((line, row.height));
 
-            // Find match highlights on this visible line
-            for &(mline, mstart, mlen, is_act) in area.find_matches {
-                if mline != line || mlen == 0 {
+            // Find match highlights on this visible line (binary-searched by line, row-local X)
+            let mut mi = area.find_matches.partition_point(|m| m.0 < line);
+            while let Some(&(mline, mstart, mlen, is_act)) = area.find_matches.get(mi) {
+                if mline != line {
+                    break;
+                }
+                mi += 1;
+                if mlen == 0 {
                     continue;
                 }
                 let a = mstart.saturating_sub(base).min(length);
@@ -533,16 +823,14 @@ impl View {
                     .is_ok()
                     {
                         for bx in &boxes[..n as usize] {
-                            find_boxes.push((
-                                rect_f(bx.left + row.x, bx.top + row.y, bx.width, bx.height),
-                                is_act,
-                            ));
+                            find_boxes
+                                .push(((bx.left, bx.top + row.y, bx.width, bx.height), is_act));
                         }
                     }
                 }
             }
 
-            // Selection highlights
+            // Selection highlights (consistent glyph-accurate rects + newline pill on blank/wrapped lines!)
             if !tab.sel.is_empty() && line >= lo.line.0 && line <= hi.line.0 {
                 let a = if line == lo.line.0 {
                     lo.col.0.saturating_sub(base).min(length)
@@ -554,9 +842,8 @@ impl View {
                 } else {
                     length
                 };
-                if a == 0 && b == length && line != active {
-                    highlights.push(rect_f(text_left, y, width as f32, row.height));
-                } else if a < b {
+                let mut last_end: Option<(f32, f32, f32)> = None;
+                if a < b {
                     if row
                         .selection
                         .as_ref()
@@ -580,13 +867,23 @@ impl View {
                     }
                     if let Some((_, _, boxes)) = &row.selection {
                         for bx in boxes {
-                            highlights.push(rect_f(
-                                bx.left + row.x,
-                                bx.top + row.y,
-                                bx.width,
-                                bx.height,
-                            ));
+                            highlights.push((bx.left, bx.top + row.y, bx.width, bx.height));
+                            last_end = Some((bx.left + bx.width, bx.top + row.y, bx.height));
                         }
+                    }
+                }
+                // Highlight the selected line-break at the end of non-final lines (makes blank lines visible!)
+                if line < hi.line.0 {
+                    let nl_w = (8.0 * scale).round();
+                    if let Some((ex, ey, eh)) = last_end {
+                        highlights.push((ex, ey, nl_w, eh));
+                    } else {
+                        let ex = if row.rtl {
+                            (width as f32 - nl_w).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        highlights.push((ex, row.y, nl_w, row.height));
                     }
                 }
             }
@@ -603,14 +900,50 @@ impl View {
         self.visible = (line - tab.top)
             .saturating_add((remaining / last) as u32)
             .max(1);
-        if self.reveal && self.caret.is_none() && active != tab.top {
+        if self.reveal && caret_local.is_none() && active != tab.top && pass < 2 {
             tab.top = active;
-            return self.paint_editor(rt, area, s, tab, cfg);
+            if style.wrap {
+                tab.offset = 0;
+                self.scroll_y = 0.;
+            }
+            return self.paint_editor_pass(rt, area, s, tab, cfg, pass + 1);
         }
+        self.horizontal_base = if style.wrap {
+            0.
+        } else {
+            tab.offset as f32 * self.advance
+        };
+        // A physical-line scrollbar has no travel on a one-line document.
+        // Use byte positions when the visible lines span more than a page.
+        self.byte_scroll = None;
+        if style.wrap
+            && let Some(first) = self.rows.get(&tab.top)
+            && (tab.offset > 0
+                || self
+                    .rows
+                    .values()
+                    .any(|r| r.height > bot_y - top_y || r.slice.is_truncated_line))
+        {
+            let total = s.byte_len().min(u32::MAX as u64) as u32;
+            let top = first.slice.slice_byte_start.0 as u32;
+            let page = ((first.slice.slice_byte_end.0 - first.slice.slice_byte_start.0) as f32
+                * ((bot_y - top_y) / first.height).min(1.)) as u32;
+            self.byte_scroll = Some((total, page.max(1).min(total.saturating_sub(1)), top));
+        }
+        self.content_overflows_v = y > bot_y + 1.0
+            || line < s.line_count()
+            || tab.top > 0
+            || tab.offset > 0
+            || self.scroll_y > 0.5;
         self.reveal = false;
+        let row_origin_x = text_left - self.scroll_x;
         for row in self.rows.values_mut() {
-            row.x = text_left - self.scroll_x;
+            row.x = row_origin_x;
         }
+        self.caret = caret_local
+            .map(|(lx, cy, ch)| ((row_origin_x + lx) as i32, cy as i32, ch.ceil() as i32));
+        tab.scroll_x = self.scroll_x;
+        tab.scroll_y = self.scroll_y;
 
         let pal = area.palette;
         unsafe {
@@ -673,17 +1006,17 @@ impl View {
             );
             rt.PushAxisAlignedClip(&text_clip.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
 
-            for &(b, is_act) in &find_boxes {
+            for &((bx, by, bw, bh), is_act) in &find_boxes {
                 if !is_act {
-                    rt.FillRectangle(&b, &br_match_oth);
+                    rt.FillRectangle(&rect_f(row_origin_x + bx, by, bw, bh), &br_match_oth);
                 }
             }
-            for b in highlights {
-                rt.FillRectangle(&b, &br_sel);
+            for &(bx, by, bw, bh) in &highlights {
+                rt.FillRectangle(&rect_f(row_origin_x + bx, by, bw, bh), &br_sel);
             }
-            for &(b, is_act) in &find_boxes {
+            for &((bx, by, bw, bh), is_act) in &find_boxes {
                 if is_act {
-                    rt.FillRectangle(&b, &br_match_act);
+                    rt.FillRectangle(&rect_f(row_origin_x + bx, by, bw, bh), &br_match_act);
                 }
             }
 
@@ -799,7 +1132,7 @@ impl View {
     /// Clean Direct2D Markdown preview matching Dark/Light theme.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_markdown_preview(
-        &self,
+        &mut self,
         rt: &ID2D1HwndRenderTarget,
         area: Rect,
         blocks: &[MarkdownPreviewBlock],
@@ -827,7 +1160,7 @@ impl View {
             let banner = Rect::new(x, y, max_w, 26.0 * s);
             draw_text(
                 rt,
-                "Markdown Preview (Press Esc to return to editor)",
+                "Markdown Preview (Esc to return to editor)",
                 &fonts.small,
                 banner,
                 &br_muted,
@@ -874,6 +1207,20 @@ impl View {
                     y += bh + pad_b;
                 }
             }
+            self.md_content_height = (y + scroll_y - area.y + 24.0 * s).max(0.0);
+            if self.md_content_height > area.h + 4.0 {
+                let sb_w = 5.0 * s;
+                let sb_x = area.x + area.w - sb_w - 4.0 * s;
+                let thumb_h = ((area.h / self.md_content_height) * area.h).clamp(28.0 * s, area.h);
+                let max_scroll = (self.md_content_height - area.h).max(1.0);
+                let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+                let ty = area.y + 4.0 * s + frac * (area.h - thumb_h - 8.0 * s);
+                let br_sb = rt.CreateSolidColorBrush(&d2d_rgba(pal.scroll_thumb, 0.58), None)?;
+                rt.FillRoundedRectangle(
+                    &Rect::new(sb_x, ty, sb_w, thumb_h).rounded(sb_w * 0.5),
+                    &br_sb,
+                );
+            }
             rt.PopAxisAlignedClip();
         }
         Ok(())
@@ -893,6 +1240,7 @@ impl View {
             let br_bg = rt.CreateSolidColorBrush(&d2d_color(pal.settings_bg), None)?;
             let br_paper = rt.CreateSolidColorBrush(&d2d_color(0xffffff), None)?;
             let br_ink = rt.CreateSolidColorBrush(&d2d_color(0x111111), None)?;
+            let br_ink_muted = rt.CreateSolidColorBrush(&d2d_color(0x555555), None)?;
             let br_shadow = rt.CreateSolidColorBrush(&d2d_rgba(0x000000, 0.25), None)?;
             let br_fg = rt.CreateSolidColorBrush(&d2d_color(pal.fg), None)?;
 
@@ -916,7 +1264,7 @@ impl View {
 
             let avail_h = (area.h - 56.0 * s).max(100.0);
             let avail_w = (area.w - 64.0 * s).max(100.0);
-            let aspect = 210.0 / 297.0;
+            let aspect = book.aspect_ratio().clamp(0.4, 2.5);
             let (pw, ph) = if avail_w / avail_h > aspect {
                 (avail_h * aspect, avail_h)
             } else {
@@ -931,9 +1279,10 @@ impl View {
             );
             rt.FillRectangle(&page_r.d2d(), &br_paper);
 
+            let wfam = platform::wide(book.font_family());
             if let Some(rows) = book.pages.get(book.page)
                 && let Ok(pfmt) = self.dw.CreateTextFormat(
-                    w!("Consolas"),
+                    PCWSTR(wfam.as_ptr()),
                     None,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
@@ -943,7 +1292,45 @@ impl View {
                 )
             {
                 let margin_x = pw * 0.08;
-                let margin_y = ph * 0.07;
+                let margin_y = ph * 0.08;
+                let hf_r_w = pw - margin_x * 2.0;
+                // Header & Footer
+                let aligns = [
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                ];
+                for (part, align) in book.header_parts(book.page).iter().zip(aligns) {
+                    if !part.is_empty() {
+                        draw_text_aligned(
+                            &self.dw,
+                            rt,
+                            part,
+                            &pfmt,
+                            Rect::new(px + margin_x, py + margin_y * 0.35, hf_r_w, margin_y * 0.5),
+                            &br_ink_muted,
+                            align,
+                        );
+                    }
+                }
+                for (part, align) in book.footer_parts(book.page).iter().zip(aligns) {
+                    if !part.is_empty() {
+                        draw_text_aligned(
+                            &self.dw,
+                            rt,
+                            part,
+                            &pfmt,
+                            Rect::new(
+                                px + margin_x,
+                                py + ph - margin_y * 0.85,
+                                hf_r_w,
+                                margin_y * 0.5,
+                            ),
+                            &br_ink_muted,
+                            align,
+                        );
+                    }
+                }
                 let line_h = ((ph - margin_y * 2.0) / rows.len().max(40) as f32).max(8.0);
                 for (i, u16_line) in rows.iter().enumerate() {
                     let ly = py + margin_y + i as f32 * line_h;

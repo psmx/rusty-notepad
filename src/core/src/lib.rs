@@ -503,6 +503,12 @@ impl DocumentEngine for CoreEngine {
         d.trim(limit);
         Ok(Some(d.outcome()))
     }
+    fn can_undo(&self, id: DocumentId) -> bool {
+        self.docs.get(&id).is_some_and(|d| !d.undo.is_empty())
+    }
+    fn can_redo(&self, id: DocumentId) -> bool {
+        self.docs.get(&id).is_some_and(|d| !d.redo.is_empty())
+    }
     fn save(
         &mut self,
         id: DocumentId,

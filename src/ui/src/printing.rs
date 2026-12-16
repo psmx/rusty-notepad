@@ -196,6 +196,7 @@ pub struct Book {
     name: String,
     settings: PageSetupSettings,
     font: Font,
+    font_family: String,
     date: String,
     time: String,
     dir: ParagraphDirection,
@@ -350,11 +351,40 @@ impl Book {
             name,
             settings,
             font,
+            font_family: a.font_family.clone(),
             date,
             time,
             dir,
         })
     }
+    pub fn aspect_ratio(&self) -> f32 {
+        (self.width.max(1) as f32) / (self.height.max(1) as f32)
+    }
+
+    pub fn font_family(&self) -> &str {
+        &self.font_family
+    }
+
+    pub fn header_parts(&self, page: usize) -> [String; 3] {
+        parts(
+            &self.settings.header,
+            &self.name,
+            page + 1,
+            &self.date,
+            &self.time,
+        )
+    }
+
+    pub fn footer_parts(&self, page: usize) -> [String; 3] {
+        parts(
+            &self.settings.footer,
+            &self.name,
+            page + 1,
+            &self.date,
+            &self.time,
+        )
+    }
+
     pub fn draw(&self, dc: HDC, r: RECT, page: usize) -> EditorResult<()> {
         let rows = self.pages.get(page).ok_or_else(invalid)?;
         let scale = ((r.right - r.left) as f32 / self.width as f32)

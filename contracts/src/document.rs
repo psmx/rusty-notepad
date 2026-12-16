@@ -269,6 +269,12 @@ pub trait DocumentEngine {
     fn apply_edit_batch(&mut self, batch: EditBatch) -> EditorResult<EditOutcome>;
     fn undo(&mut self, id: DocumentId) -> EditorResult<Option<EditOutcome>>;
     fn redo(&mut self, id: DocumentId) -> EditorResult<Option<EditOutcome>>;
+    fn can_undo(&self, _id: DocumentId) -> bool {
+        true
+    }
+    fn can_redo(&self, _id: DocumentId) -> bool {
+        true
+    }
     fn save(
         &mut self,
         id: DocumentId,

@@ -11,7 +11,10 @@ use super::{
         SettingsHit, SettingsState, TextBox,
     },
     platform::*,
-    popup::{MenuAction, MenuEntry, PopupController, PopupOrigin, WM_POPUP_ACTION},
+    popup::{
+        MenuAction, MenuEntry, PopupAlign, PopupController, PopupKeyOutcome, PopupOrigin,
+        WM_POPUP_ACTION,
+    },
     theme::{ThemePalette, apply_dwm_chrome, clean_ui_text, d2d_color},
     view::{EditorArea, View},
     *,
@@ -35,6 +38,78 @@ use windows::{
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const TIMER_BLINK: usize = 1;
+const TIMER_AUTOSCROLL: usize = 2;
+
+fn word_range_at(
+    s: &impl DocumentSnapshotReader,
+    lp: LineUtf16Pos,
+) -> Option<(ByteOffset, ByteOffset)> {
+    let slice = s.line_viewport_slice(
+        lp.line,
+        lp.col.0.saturating_sub(512),
+        MAX_LAYOUT_SLICE_BYTES,
+    )?;
+    let offset = lp.col.0.checked_sub(slice.slice_utf16_start)? as usize;
+    let full = String::from_utf16(&slice.utf16_text).ok()?;
+    if full.is_empty() {
+        let r = s.line_byte_range(lp.line)?;
+        return Some((r.start, r.end));
+    }
+    // Map UTF-16 offset into UTF-8 byte index within `full`
+    let mut byte_pos = 0usize;
+    let mut u16_acc = 0usize;
+    for (i, ch) in full.char_indices() {
+        if u16_acc >= offset {
+            byte_pos = i;
+            break;
+        }
+        u16_acc += ch.len_utf16();
+        byte_pos = i + ch.len_utf8();
+    }
+    if byte_pos >= full.len() {
+        byte_pos = full.char_indices().next_back().map_or(0, |(i, _)| i);
+    }
+    let classify = |c: char| -> u8 {
+        if c.is_whitespace() {
+            0
+        } else if c.is_alphanumeric() || c == '_' {
+            1
+        } else {
+            2
+        }
+    };
+    let clicked = full[byte_pos..].chars().next()?;
+    let kind = classify(clicked);
+    let mut start_b = byte_pos;
+    for (i, c) in full[..byte_pos].char_indices().rev() {
+        if classify(c) != kind {
+            break;
+        }
+        start_b = i;
+    }
+    let mut end_b = byte_pos + clicked.len_utf8();
+    for (i, c) in full[end_b..].char_indices() {
+        if classify(c) != kind {
+            break;
+        }
+        end_b = byte_pos + clicked.len_utf8() + i + c.len_utf8();
+    }
+    let start_u16 = slice.slice_utf16_start + full[..start_b].encode_utf16().count() as u32;
+    let end_u16 = slice.slice_utf16_start + full[..end_b].encode_utf16().count() as u32;
+    let start = s.line_utf16_to_byte(LineUtf16Pos {
+        line: lp.line,
+        col: LineUtf16Col(start_u16),
+    })?;
+    let end = s.line_utf16_to_byte(LineUtf16Pos {
+        line: lp.line,
+        col: LineUtf16Col(end_u16),
+    })?;
+    Some((
+        s.clamp_to_valid_caret(start, MoveBias::Backward),
+        s.clamp_to_valid_caret(end, MoveBias::Forward),
+    ))
+}
 
 fn os(e: Error) -> EditorError {
     error(ErrorKind::IoFailure).with_os_error(e.code().0 as u32)
@@ -202,12 +277,48 @@ impl Drop for Owned {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextBoxTarget {
+    Find,
+    Replace,
+    GotoLine,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragMode {
     None,
     SelectText,
+    SelectTextBox { target: TextBoxTarget },
     VScroll { grab_offset: i32 },
     HScroll { grab_offset: i32 },
+    SettingsScroll { grab_offset: i32 },
     ReorderTab { index: usize, start_x: i32 },
+    PressChrome(HitTarget),
+    PressFind(FindHit),
+    PressSettings(SettingsHit),
+    PressModal(ModalHit),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StatusCacheKey {
+    doc: DocumentId,
+    rev: Revision,
+    sel: Selection,
+    zoom: u16,
+    pending_eol: Option<LineEndingKind>,
+    pending_enc: Option<TextEncoding>,
+    language: Option<String>,
+    markdown: bool,
+    locale: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FindCacheKey {
+    doc: DocumentId,
+    rev: Revision,
+    pattern: String,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
 }
 
 struct Shell<'a, E: DocumentEngine, L: LocalizationService, S: SearchService> {
@@ -218,12 +329,24 @@ struct Shell<'a, E: DocumentEngine, L: LocalizationService, S: SearchService> {
     palette: ThemePalette,
     layout: ChromeLayout,
     popup: PopupController,
+    context_textbox: Option<TextBoxTarget>,
     find: FindBarState,
     find_focused: bool,
     find_matches: Vec<(u32, u32, u32, bool)>,
+    find_all_ranges: Vec<std::ops::Range<ByteOffset>>,
+    find_cache_key: Option<FindCacheKey>,
+    status_cache: Option<(StatusCacheKey, chrome::StatusData)>,
+    skip_reveal: bool,
     modal: Option<ModalDialog>,
     modal_hover: ModalHit,
+    modal_pressed: ModalHit,
     settings: SettingsState,
+    tab_scroll: usize,
+    preferred_x: Option<f32>,
+    drag_mouse_pos: (i32, i32),
+    autoscroll_active: bool,
+    update_rx: Option<std::sync::mpsc::Receiver<String>>,
+    manual_update_rx: Option<std::sync::mpsc::Receiver<updates::ManualCheckResult>>,
     access: Option<access::Access>,
     worker: tools::Worker,
     md_blocks: Option<Vec<MarkdownPreviewBlock>>,
@@ -289,6 +412,32 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
                 return Err(Error::from_thread());
             }
             let rtl = self.locale.ui_direction() == UiDirection::Rtl;
+            let (init_x, init_y, init_w, init_h, init_max) =
+                if let Some((sx, sy, sw, sh, smax)) = self.saved_window_placement() {
+                    let mon = MonitorFromPoint(
+                        POINT {
+                            x: sx + 40,
+                            y: sy + 40,
+                        },
+                        MONITOR_DEFAULTTONEAREST,
+                    );
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        let wr = mi.rcWork;
+                        let cw = (sw as i32).clamp(460, (wr.right - wr.left).max(460));
+                        let ch = (sh as i32).clamp(300, (wr.bottom - wr.top).max(300));
+                        let cx = sx.clamp(wr.left, (wr.right - cw).max(wr.left));
+                        let cy = sy.clamp(wr.top, (wr.bottom - ch).max(wr.top));
+                        (cx, cy, cw, ch, smax)
+                    } else {
+                        (CW_USEDEFAULT, CW_USEDEFAULT, 1120, 740, false)
+                    }
+                } else {
+                    (CW_USEDEFAULT, CW_USEDEFAULT, 1120, 740, false)
+                };
             let h = CreateWindowExW(
                 if rtl {
                     WS_EX_RTLREADING
@@ -296,12 +445,12 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
                     WINDOW_EX_STYLE(0)
                 },
                 class,
-                w!("Untitled — Notepad"),
+                w!("Untitled — Rusty Notepad"),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                1120,
-                740,
+                init_x,
+                init_y,
+                init_w,
+                init_h,
                 None,
                 None,
                 Some(instance),
@@ -337,12 +486,24 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
                 palette,
                 layout: ChromeLayout::default(),
                 popup: PopupController::default(),
+                context_textbox: None,
                 find: FindBarState::default(),
                 find_focused: false,
                 find_matches: Vec::new(),
+                find_all_ranges: Vec::new(),
+                find_cache_key: None,
+                status_cache: None,
+                skip_reveal: false,
                 modal: None,
                 modal_hover: ModalHit::None,
+                modal_pressed: ModalHit::None,
                 settings: SettingsState::default(),
+                tab_scroll: 0,
+                preferred_x: None,
+                drag_mouse_pos: (0, 0),
+                autoscroll_active: false,
+                update_rx: None,
+                manual_update_rx: None,
                 access: None,
                 worker: Default::default(),
                 md_blocks: None,
@@ -359,8 +520,8 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
                 last_click_time: None,
                 last_click_pos: (0, 0),
                 click_streak: 0,
-                w: 1120,
-                h: 740,
+                w: init_w,
+                h: init_h,
                 dpi,
                 app: self,
             };
@@ -391,11 +552,17 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
                 return Ok(());
             }
 
+            shell.update_rx = Some(updates::start());
             let slot = RefCell::new(&mut shell as &mut dyn Events);
             SetWindowLongPtrW(h, GWLP_USERDATA, (&raw const slot) as isize);
-            let _ = ShowWindow(h, SW_SHOW);
+            let _ = ShowWindow(h, if init_max { SW_MAXIMIZE } else { SW_SHOW });
             let _ = SetFocus(Some(h));
-            SetTimer(Some(h), 1, GetCaretBlinkTime().clamp(250, 900), None);
+            SetTimer(
+                Some(h),
+                TIMER_BLINK,
+                GetCaretBlinkTime().clamp(250, 900),
+                None,
+            );
             let mut msg = MSG::default();
             loop {
                 let result = GetMessageW(&mut msg, None, 0, 0).0;
@@ -415,6 +582,51 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
 }
 
 impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L, S> {
+    fn is_ar(&self) -> bool {
+        self.app.locale.active_locale().starts_with("ar")
+    }
+
+    fn record_window_placement(&self) {
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(self.hwnd, &mut wp) }.is_ok() {
+            let nr = wp.rcNormalPosition;
+            let w = (nr.right - nr.left).max(0) as u32;
+            let h = (nr.bottom - nr.top).max(0) as u32;
+            let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+            self.app
+                .set_window_placement(nr.left, nr.top, w, h, maximized);
+        }
+    }
+
+    fn cached_status(&mut self) -> chrome::StatusData {
+        let Ok(m) = self.app.metadata() else {
+            return chrome::StatusData::default();
+        };
+        let tab = self.app.tab();
+        let key = StatusCacheKey {
+            doc: m.id,
+            rev: m.revision,
+            sel: tab.sel,
+            zoom: self.app.settings.appearance.zoom_percent,
+            pending_eol: tab.pending_eol,
+            pending_enc: tab.pending_encoding,
+            language: tab.language.clone(),
+            markdown: tab.markdown,
+            locale: self.app.locale.active_locale().to_owned(),
+        };
+        if let Some((prev_key, prev_val)) = &self.status_cache
+            && *prev_key == key
+        {
+            return prev_val.clone();
+        }
+        let data = self.app.status_data().unwrap_or_default();
+        self.status_cache = Some((key, data.clone()));
+        data
+    }
+
     fn menu_labels(&self) -> [String; 3] {
         [
             clean_ui_text(&self.app.locale.text("menu.file")),
@@ -448,7 +660,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
     }
 
     fn refresh(&mut self) {
-        self.view.reveal = true;
+        self.view.reveal = !std::mem::take(&mut self.skip_reveal);
         self.view.blink = true;
         if let Err(e) = self.sync() {
             self.alert(os(e));
@@ -510,19 +722,25 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
 
     fn recompute_layout(&mut self) {
         let rtl = self.app.locale.ui_direction() == UiDirection::Rtl;
+        let status = self.cached_status();
         let a = &self.app.settings.appearance;
-        let status = self.app.status_data().unwrap_or_default();
         let total_lines = self.app.metadata().map_or(1, |m| m.line_count.max(1));
         let show_h = !self.app.settings.editor.word_wrap
             && self.view.max_row_width > self.layout.editor_rect.w.max(200.0);
+        let (total_lines, visible_lines, top_line) = self.view.byte_scroll.unwrap_or((
+            total_lines,
+            self.view.visible.max(1),
+            self.app.tab().top,
+        ));
         let scroll = ScrollState {
             total_lines,
-            visible_lines: self.view.visible.max(1),
-            top_line: self.app.tab().top,
+            visible_lines,
+            top_line,
+            force_show_v: self.view.content_overflows_v,
             show_h,
             h_max: self.view.max_row_width,
             h_page: self.layout.editor_rect.w.max(1.0),
-            h_pos: self.view.scroll_x,
+            h_pos: self.view.horizontal_base + self.view.scroll_x,
         };
         let labels = self.menu_labels();
         self.layout = ChromeLayout::compute(
@@ -534,80 +752,113 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
             a.show_status_bar,
             self.app.tab_count(),
             self.app.active_index(),
+            self.tab_scroll,
             &labels,
             &status,
             &scroll,
             self.settings.open,
         );
+        self.tab_scroll = self.layout.tab_start_idx;
     }
 
     fn refresh_find_matches(&mut self) {
-        self.find_matches.clear();
         if !self.find.open || self.find.find_box.text.is_empty() {
+            self.find_matches.clear();
+            self.find_all_ranges.clear();
+            self.find_cache_key = None;
             self.find.match_total = 0;
             self.find.match_index = None;
+            self.find.match_truncated = false;
             self.find.not_found = false;
+            self.find.regex_error = false;
             return;
         }
         let Ok(snap) = self.app.snapshot() else {
             return;
         };
-        // Bounded match scan for responsive live highlighting even on massive files.
-        let q = self.find.build_query(false);
         let sel = self.app.selection().ordered_range();
-        let top = self.app.tab().top;
-        let bot = top.saturating_add(self.view.visible.max(40) + 4);
-        let cancel = CancellationToken::none();
-
-        let mut total = 0usize;
-        let mut active_idx = None;
-        let mut cursor = ByteOffset(0);
-        let limit = if snap.byte_len() > 2 * 1024 * 1024 {
-            200
-        } else {
-            2000
+        let key = FindCacheKey {
+            doc: snap.id(),
+            rev: snap.revision(),
+            pattern: self.find.find_box.text.clone(),
+            case_sensitive: self.find.case_sensitive,
+            whole_word: self.find.whole_word,
+            regex: self.find.regex,
         };
-        let mut q_nowrap = q.clone();
-        q_nowrap.wrap_around = false;
-
-        while total < limit {
-            match self.app.search.find_next(&snap, &q_nowrap, cursor, &cancel) {
-                Ok(Some(hit)) => {
-                    if hit.byte_range.start < cursor {
-                        break;
-                    }
-                    let is_active = hit.byte_range == sel;
-                    if is_active {
-                        active_idx = Some(total);
-                    }
-                    let ln = hit.line_pos.line.0;
-                    if ln >= top && ln <= bot {
+        if self.find_cache_key.as_ref() != Some(&key) {
+            self.find_matches.clear();
+            self.find_all_ranges.clear();
+            let mut q = self.find.build_query(false);
+            q.wrap_around = false;
+            let limit = if snap.byte_len() > 2 * 1024 * 1024 {
+                500
+            } else {
+                2000
+            };
+            let cancel = CancellationToken::none();
+            match self.app.search.find_bounded(&snap, &q, limit, &cancel) {
+                Ok((hits, truncated)) => {
+                    self.find.regex_error = false;
+                    self.find.match_total = hits.len();
+                    self.find.match_truncated = truncated;
+                    self.find.not_found = hits.is_empty();
+                    for hit in hits {
+                        let ln = hit.line_pos.line.0;
+                        let is_active = hit.byte_range == sel;
                         let start_col = hit.line_pos.col.0;
                         let end_col = snap
                             .byte_to_line_utf16(hit.byte_range.end)
                             .filter(|p| p.line == hit.line_pos.line)
                             .map(|p| p.col.0)
+                            .or_else(|| {
+                                snap.line_byte_range(hit.line_pos.line)
+                                    .and_then(|r| snap.byte_to_line_utf16(r.end))
+                                    .map(|p| p.col.0)
+                            })
                             .unwrap_or(start_col);
-                        self.find_matches.push((
-                            ln,
-                            start_col,
-                            end_col.saturating_sub(start_col),
-                            is_active,
-                        ));
+                        let mlen = end_col.saturating_sub(start_col);
+                        if mlen > 0 {
+                            self.find_matches.push((ln, start_col, mlen, is_active));
+                        }
+                        self.find_all_ranges.push(hit.byte_range);
                     }
-                    total += 1;
-                    let next = ByteOffset(hit.byte_range.end.0.max(hit.byte_range.start.0 + 1));
-                    if next.0 > snap.byte_len() {
-                        break;
-                    }
-                    cursor = next;
+                    self.find_cache_key = Some(key);
                 }
-                _ => break,
+                Err(e) if e.kind == ErrorKind::RegexSyntaxError => {
+                    self.find.regex_error = true;
+                    self.find.match_total = 0;
+                    self.find.match_index = None;
+                    self.find.match_truncated = false;
+                    self.find.not_found = false;
+                    self.find_cache_key = Some(key);
+                    return;
+                }
+                Err(_) => {
+                    self.find.regex_error = false;
+                    self.find.match_total = 0;
+                    self.find.match_index = None;
+                    self.find.match_truncated = false;
+                    self.find.not_found = true;
+                    self.find_cache_key = Some(key);
+                    return;
+                }
             }
         }
-        self.find.match_total = total;
+        // Always keep active match index & active highlight synced with current selection in O(N_matches)
+        let active_idx = self.find_all_ranges.iter().position(|r| *r == sel);
         self.find.match_index = active_idx;
-        self.find.not_found = total == 0;
+        if let Some(sel_start_pos) = snap.byte_to_line_utf16(sel.start) {
+            let sel_end_col = snap
+                .byte_to_line_utf16(sel.end)
+                .filter(|p| p.line == sel_start_pos.line)
+                .map(|p| p.col.0);
+            for (ln, sc, len, is_act) in &mut self.find_matches {
+                *is_act = !sel.is_empty()
+                    && *ln == sel_start_pos.line.0
+                    && *sc == sel_start_pos.col.0
+                    && sel_end_col.is_some_and(|ec| ec.saturating_sub(*sc) == *len);
+            }
+        }
     }
 
     fn paint(&mut self) -> WinResult<()> {
@@ -624,13 +875,14 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
         let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
         let tabs = self.tab_visuals();
         let labels = self.menu_labels();
-        let status = self.app.status_data().unwrap_or_default();
+        let status = self.cached_status();
         let open_menu = match self.popup.origin {
             Some(PopupOrigin::MenuBar(i)) => Some(i),
             _ => None,
         };
         let s = self.layout.scale;
         let rtl = self.layout.rtl;
+        let ar = self.is_ar();
 
         unsafe {
             rt.BeginDraw();
@@ -654,6 +906,9 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                 &self.app.settings,
                 self.dpi,
                 s,
+                rtl,
+                ar,
+                matches!(self.drag, DragMode::SettingsScroll { .. }),
             )?;
         } else if let Some(book) = &self.preview {
             let area = Rect::new(
@@ -715,6 +970,8 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                 let rep_hint = clean_ui_text(&self.app.locale.text("search.field.replace"));
                 let rep_lbl = clean_ui_text(&self.app.locale.text("search.action.replace"));
                 let all_lbl = clean_ui_text(&self.app.locale.text("search.action.replace_all"));
+                let find_has_focus =
+                    unsafe { GetFocus() } == self.hwnd && self.find_focused && self.modal.is_none();
                 self.find.paint(
                     &self.view.dw,
                     &rt,
@@ -723,6 +980,8 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                     &self.palette,
                     s,
                     rtl,
+                    ar,
+                    find_has_focus,
                     self.view.blink,
                     &find_hint,
                     &rep_hint,
@@ -771,8 +1030,11 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                 &self.fonts,
                 &self.palette,
                 self.modal_hover,
+                self.modal_pressed,
                 self.view.blink,
                 s,
+                rtl,
+                ar,
             )?;
         }
 
@@ -859,6 +1121,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
     }
 
     fn request_window_close(&mut self) -> EditorResult<()> {
+        self.record_window_placement();
         if self.app.checkpoint().unwrap_or(false) {
             unsafe { PostQuitMessage(0) };
             return Ok(());
@@ -915,6 +1178,11 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
         }
+        let align = if self.layout.rtl {
+            PopupAlign::Right
+        } else {
+            PopupAlign::Left
+        };
         let _ = self.popup.open(
             self.hwnd,
             &self.view.d2,
@@ -924,16 +1192,25 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
             items,
             pt.x,
             pt.y,
+            align,
+            false,
             self.dpi,
             self.layout.rtl,
         );
         self.redraw();
     }
 
-    fn open_context_menu(&mut self, origin: PopupOrigin, client_x: i32, client_y: i32) {
+    fn open_context_menu(
+        &mut self,
+        origin: PopupOrigin,
+        client_x: i32,
+        client_y: i32,
+        open_above: bool,
+    ) {
         let items = match origin {
             PopupOrigin::ContextEditor => self.build_editor_context_menu(),
             PopupOrigin::ContextTab(idx) => self.build_tab_context_menu(idx),
+            PopupOrigin::ContextTextBox => self.build_textbox_context_menu(),
             PopupOrigin::StatusEol => self.build_eol_menu(),
             PopupOrigin::StatusEncoding => self.build_encoding_menu(),
             PopupOrigin::StatusZoom => self.build_zoom_menu(),
@@ -947,6 +1224,11 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
         }
+        let align = if self.layout.rtl && matches!(origin, PopupOrigin::MenuBar(_)) {
+            PopupAlign::Right
+        } else {
+            PopupAlign::Left
+        };
         let _ = self.popup.open(
             self.hwnd,
             &self.view.d2,
@@ -956,6 +1238,8 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
             items,
             pt.x,
             pt.y,
+            align,
+            open_above,
             self.dpi,
             self.layout.rtl,
         );
@@ -1099,209 +1383,240 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                     ),
                 ]
             }
-            // Edit menu (1-by-1 Windows 11 Notepad order)
-            1 => vec![
-                item(
-                    self.t("menu.edit.undo"),
-                    "Ctrl+Z",
-                    MenuAction::Command(EditUndo),
-                    true,
-                    false,
-                ),
-                item(
-                    self.t("menu.edit.redo"),
-                    "Ctrl+Y",
-                    MenuAction::Command(EditRedo),
-                    true,
-                    false,
-                ),
-                MenuEntry::Separator,
-                item(
-                    self.t("menu.edit.cut"),
-                    "Ctrl+X",
-                    MenuAction::Command(EditCut),
-                    has_sel,
-                    false,
-                ),
-                item(
-                    self.t("menu.edit.copy"),
-                    "Ctrl+C",
-                    MenuAction::Command(EditCopy),
-                    has_sel,
-                    false,
-                ),
-                item(
-                    self.t("menu.edit.paste"),
-                    "Ctrl+V",
-                    MenuAction::Command(EditPaste),
-                    true,
-                    false,
-                ),
-                item(
-                    self.t("menu.edit.delete"),
-                    "Del",
-                    MenuAction::Command(EditDelete),
-                    true,
-                    false,
-                ),
-                MenuEntry::Separator,
-                item(
-                    self.t("menu.edit.find"),
-                    "Ctrl+F",
-                    MenuAction::Command(SearchOpenFind),
-                    true,
-                    false,
-                ),
-                item(
-                    self.t("menu.edit.next"),
-                    "F3",
-                    MenuAction::Command(SearchFindNext),
-                    true,
-                    false,
-                ),
-                item(
-                    self.t("menu.edit.previous"),
-                    "Shift+F3",
-                    MenuAction::Command(SearchFindPrev),
-                    true,
-                    false,
-                ),
-                item(
-                    self.t("menu.edit.replace"),
-                    "Ctrl+H",
-                    MenuAction::Command(SearchOpenReplace),
-                    true,
-                    false,
-                ),
-                item(
-                    self.t("menu.edit.goto_line"),
-                    "Ctrl+G",
-                    MenuAction::Command(EditGotoLine),
-                    true,
-                    false,
-                ),
-                MenuEntry::Separator,
-                item(
-                    self.t("menu.edit.select_all"),
-                    "Ctrl+A",
-                    MenuAction::Command(EditSelectAll),
-                    true,
-                    false,
-                ),
-                item(
-                    self.t("menu.edit.time_date"),
-                    "F5",
-                    MenuAction::Command(EditInsertDateTime),
-                    true,
-                    false,
-                ),
-                MenuEntry::Separator,
-                item("Font".into(), "", MenuAction::OpenFontSettings, true, false),
-                item(
-                    "Right-to-left reading order".into(),
-                    "",
-                    MenuAction::Command(EditToggleParagraphDirection(
-                        if tab.direction == ParagraphDirection::Rtl {
-                            ParagraphDirection::Auto
+            // Edit menu (1-by-1 Windows 11 Notepad order with live enabled states)
+            1 => {
+                let can_undo = self.app.can_undo();
+                let can_redo = self.app.can_redo();
+                let can_paste = clipboard_has_text();
+                let can_del = has_sel || self.app.metadata().is_ok_and(|m| m.byte_len > 0);
+                let ar = self.is_ar();
+                vec![
+                    item(
+                        self.t("menu.edit.undo"),
+                        "Ctrl+Z",
+                        MenuAction::Command(EditUndo),
+                        can_undo,
+                        false,
+                    ),
+                    item(
+                        self.t("menu.edit.redo"),
+                        "Ctrl+Y",
+                        MenuAction::Command(EditRedo),
+                        can_redo,
+                        false,
+                    ),
+                    MenuEntry::Separator,
+                    item(
+                        self.t("menu.edit.cut"),
+                        "Ctrl+X",
+                        MenuAction::Command(EditCut),
+                        has_sel,
+                        false,
+                    ),
+                    item(
+                        self.t("menu.edit.copy"),
+                        "Ctrl+C",
+                        MenuAction::Command(EditCopy),
+                        has_sel,
+                        false,
+                    ),
+                    item(
+                        self.t("menu.edit.paste"),
+                        "Ctrl+V",
+                        MenuAction::Command(EditPaste),
+                        can_paste,
+                        false,
+                    ),
+                    item(
+                        self.t("menu.edit.delete"),
+                        "Del",
+                        MenuAction::Command(EditDelete),
+                        can_del,
+                        false,
+                    ),
+                    MenuEntry::Separator,
+                    item(
+                        self.t("menu.edit.find"),
+                        "Ctrl+F",
+                        MenuAction::Command(SearchOpenFind),
+                        true,
+                        false,
+                    ),
+                    item(
+                        self.t("menu.edit.next"),
+                        "F3",
+                        MenuAction::Command(SearchFindNext),
+                        true,
+                        false,
+                    ),
+                    item(
+                        self.t("menu.edit.previous"),
+                        "Shift+F3",
+                        MenuAction::Command(SearchFindPrev),
+                        true,
+                        false,
+                    ),
+                    item(
+                        self.t("menu.edit.replace"),
+                        "Ctrl+H",
+                        MenuAction::Command(SearchOpenReplace),
+                        true,
+                        false,
+                    ),
+                    item(
+                        self.t("menu.edit.goto_line"),
+                        "Ctrl+G",
+                        MenuAction::Command(EditGotoLine),
+                        true,
+                        false,
+                    ),
+                    MenuEntry::Separator,
+                    item(
+                        self.t("menu.edit.select_all"),
+                        "Ctrl+A",
+                        MenuAction::Command(EditSelectAll),
+                        true,
+                        false,
+                    ),
+                    item(
+                        self.t("menu.edit.time_date"),
+                        "F5",
+                        MenuAction::Command(EditInsertDateTime),
+                        true,
+                        false,
+                    ),
+                    MenuEntry::Separator,
+                    item(
+                        if ar { "الخط" } else { "Font" }.into(),
+                        "",
+                        MenuAction::OpenFontSettings,
+                        true,
+                        false,
+                    ),
+                    item(
+                        if ar {
+                            "اتجاه القراءة من اليمين إلى اليسار"
                         } else {
-                            ParagraphDirection::Rtl
-                        },
-                    )),
-                    true,
-                    tab.direction == ParagraphDirection::Rtl,
-                ),
-            ],
+                            "Right-to-left reading order"
+                        }
+                        .into(),
+                        "",
+                        MenuAction::Command(EditToggleParagraphDirection(
+                            if tab.direction == ParagraphDirection::Rtl {
+                                ParagraphDirection::Auto
+                            } else {
+                                ParagraphDirection::Rtl
+                            },
+                        )),
+                        true,
+                        tab.direction == ParagraphDirection::Rtl,
+                    ),
+                ]
+            }
             // View menu (1-by-1 Windows 11 Notepad order + optional dev/markdown tools)
-            _ => vec![
-                MenuEntry::Submenu {
-                    label: "Zoom".into(),
-                    enabled: true,
-                    items: self.build_zoom_menu(),
-                },
-                item(
-                    self.t("menu.view.status_bar"),
-                    "",
-                    MenuAction::Command(ViewToggleStatusBar),
-                    true,
-                    self.app.settings.appearance.show_status_bar,
-                ),
-                item(
-                    self.t("menu.view.word_wrap"),
-                    "Alt+Z",
-                    MenuAction::Command(ViewToggleWordWrap),
-                    true,
-                    self.app.settings.editor.word_wrap,
-                ),
-                MenuEntry::Separator,
-                item(
-                    self.t("command.dev.toggle_line_numbers"),
-                    "",
-                    MenuAction::Command(DevToggleLineNumbers),
-                    true,
-                    tab.show_line_numbers,
-                ),
-                MenuEntry::Submenu {
-                    label: self.t("command.dev.set_language"),
-                    enabled: true,
-                    items: self.build_mode_menu(),
-                },
-                item(
-                    self.t("markdown.mode.preview"),
-                    "",
-                    MenuAction::Command(MarkdownSetViewMode(MarkdownViewMode::Preview)),
-                    true,
-                    self.md_blocks.is_some(),
-                ),
-                item(
-                    self.t("menu.view.focus"),
-                    "F11",
-                    MenuAction::Command(ViewToggleFocusMode),
-                    true,
-                    self.app.settings.appearance.focus_mode,
-                ),
-                MenuEntry::Separator,
-                MenuEntry::Submenu {
-                    label: "Theme".into(),
-                    enabled: true,
-                    items: vec![
-                        item(
-                            "Use system setting".into(),
-                            "",
-                            MenuAction::Theme(ThemeMode::System),
-                            true,
-                            self.app.settings.appearance.theme == ThemeMode::System,
-                        ),
-                        item(
-                            "Light".into(),
-                            "",
-                            MenuAction::Theme(ThemeMode::Light),
-                            true,
-                            self.app.settings.appearance.theme == ThemeMode::Light,
-                        ),
-                        item(
-                            "Dark".into(),
-                            "",
-                            MenuAction::Theme(ThemeMode::Dark),
-                            true,
-                            self.app.settings.appearance.theme == ThemeMode::Dark,
-                        ),
-                    ],
-                },
-                item(
-                    self.t("menu.view.settings"),
-                    "",
-                    MenuAction::Command(ViewOpenSettings),
-                    true,
-                    false,
-                ),
-                item(
-                    self.t("command.help.open_about"),
-                    "",
-                    MenuAction::Command(HelpOpenAbout),
-                    true,
-                    false,
-                ),
-            ],
+            _ => {
+                let ar = self.is_ar();
+                vec![
+                    MenuEntry::Submenu {
+                        label: if ar {
+                            "التكبير/التصغير"
+                        } else {
+                            "Zoom"
+                        }
+                        .into(),
+                        enabled: true,
+                        items: self.build_zoom_menu(),
+                    },
+                    item(
+                        self.t("menu.view.status_bar"),
+                        "",
+                        MenuAction::Command(ViewToggleStatusBar),
+                        true,
+                        self.app.settings.appearance.show_status_bar,
+                    ),
+                    item(
+                        self.t("menu.view.word_wrap"),
+                        "Alt+Z",
+                        MenuAction::Command(ViewToggleWordWrap),
+                        true,
+                        self.app.settings.editor.word_wrap,
+                    ),
+                    MenuEntry::Separator,
+                    item(
+                        self.t("command.dev.toggle_line_numbers"),
+                        "",
+                        MenuAction::Command(DevToggleLineNumbers),
+                        true,
+                        tab.show_line_numbers,
+                    ),
+                    MenuEntry::Submenu {
+                        label: self.t("command.dev.set_language"),
+                        enabled: true,
+                        items: self.build_mode_menu(),
+                    },
+                    item(
+                        self.t("markdown.mode.preview"),
+                        "",
+                        MenuAction::Command(MarkdownSetViewMode(MarkdownViewMode::Preview)),
+                        true,
+                        self.md_blocks.is_some(),
+                    ),
+                    item(
+                        self.t("menu.view.focus"),
+                        "F11",
+                        MenuAction::Command(ViewToggleFocusMode),
+                        true,
+                        self.app.settings.appearance.focus_mode,
+                    ),
+                    MenuEntry::Separator,
+                    MenuEntry::Submenu {
+                        label: if ar { "المظهر" } else { "Theme" }.into(),
+                        enabled: true,
+                        items: vec![
+                            item(
+                                if ar {
+                                    "إعداد النظام"
+                                } else {
+                                    "Use system setting"
+                                }
+                                .into(),
+                                "",
+                                MenuAction::Theme(ThemeMode::System),
+                                true,
+                                self.app.settings.appearance.theme == ThemeMode::System,
+                            ),
+                            item(
+                                if ar { "فاتح" } else { "Light" }.into(),
+                                "",
+                                MenuAction::Theme(ThemeMode::Light),
+                                true,
+                                self.app.settings.appearance.theme == ThemeMode::Light,
+                            ),
+                            item(
+                                if ar { "داكن" } else { "Dark" }.into(),
+                                "",
+                                MenuAction::Theme(ThemeMode::Dark),
+                                true,
+                                self.app.settings.appearance.theme == ThemeMode::Dark,
+                            ),
+                        ],
+                    },
+                    item(
+                        self.t("menu.view.settings"),
+                        "",
+                        MenuAction::Command(ViewOpenSettings),
+                        true,
+                        false,
+                    ),
+                    item(
+                        self.t("command.help.open_about"),
+                        "",
+                        MenuAction::Command(HelpOpenAbout),
+                        true,
+                        false,
+                    ),
+                ]
+            }
         }
     }
 
@@ -1459,13 +1774,35 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
             )
         })
         .collect();
+        let can_undo = self.app.can_undo();
+        let can_paste = clipboard_has_text();
+        let can_del = has_sel || self.app.metadata().is_ok_and(|m| m.byte_len > 0);
+        let ar = self.is_ar();
         vec![
-            item(self.t("menu.edit.undo"), "Ctrl+Z", EditUndo, true, false),
+            item(
+                self.t("menu.edit.undo"),
+                "Ctrl+Z",
+                EditUndo,
+                can_undo,
+                false,
+            ),
             MenuEntry::Separator,
             item(self.t("menu.edit.cut"), "Ctrl+X", EditCut, has_sel, false),
             item(self.t("menu.edit.copy"), "Ctrl+C", EditCopy, has_sel, false),
-            item(self.t("menu.edit.paste"), "Ctrl+V", EditPaste, true, false),
-            item(self.t("menu.edit.delete"), "Del", EditDelete, true, false),
+            item(
+                self.t("menu.edit.paste"),
+                "Ctrl+V",
+                EditPaste,
+                can_paste,
+                false,
+            ),
+            item(
+                self.t("menu.edit.delete"),
+                "Del",
+                EditDelete,
+                can_del,
+                false,
+            ),
             MenuEntry::Separator,
             item(
                 self.t("menu.edit.select_all"),
@@ -1476,7 +1813,12 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
             ),
             MenuEntry::Separator,
             item(
-                "Right-to-left reading order".into(),
+                if ar {
+                    "اتجاه القراءة من اليمين إلى اليسار"
+                } else {
+                    "Right-to-left reading order"
+                }
+                .into(),
                 "",
                 EditToggleParagraphDirection(if tab.direction == ParagraphDirection::Rtl {
                     ParagraphDirection::Auto
@@ -1492,6 +1834,76 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                 items: ucc,
             },
         ]
+    }
+
+    fn build_textbox_context_menu(&self) -> Vec<MenuEntry> {
+        let tb = self.textbox_ref(self.context_textbox);
+        let has_sel = tb.is_some_and(|t| !t.selection_range().is_empty());
+        let has_text = tb.is_some_and(|t| !t.text.is_empty());
+        let can_paste = clipboard_has_text();
+        let mk =
+            |label: String, shortcut: &str, action: MenuAction, enabled: bool| MenuEntry::Item {
+                label,
+                shortcut: shortcut.to_owned(),
+                action,
+                enabled,
+                checked: false,
+            };
+        vec![
+            mk(
+                self.t("menu.edit.cut"),
+                "Ctrl+X",
+                MenuAction::TextBoxCut,
+                has_sel,
+            ),
+            mk(
+                self.t("menu.edit.copy"),
+                "Ctrl+C",
+                MenuAction::TextBoxCopy,
+                has_sel,
+            ),
+            mk(
+                self.t("menu.edit.paste"),
+                "Ctrl+V",
+                MenuAction::TextBoxPaste,
+                can_paste,
+            ),
+            mk(
+                self.t("menu.edit.delete"),
+                "Del",
+                MenuAction::TextBoxDelete,
+                has_sel,
+            ),
+            MenuEntry::Separator,
+            mk(
+                self.t("menu.edit.select_all"),
+                "Ctrl+A",
+                MenuAction::TextBoxSelectAll,
+                has_text,
+            ),
+        ]
+    }
+
+    fn textbox_ref(&self, target: Option<TextBoxTarget>) -> Option<&TextBox> {
+        match target? {
+            TextBoxTarget::Find => Some(&self.find.find_box),
+            TextBoxTarget::Replace => Some(&self.find.replace_box),
+            TextBoxTarget::GotoLine => match &self.modal {
+                Some(ModalDialog::GotoLine { input, .. }) => Some(input),
+                _ => None,
+            },
+        }
+    }
+
+    fn textbox_mut(&mut self, target: TextBoxTarget) -> Option<&mut TextBox> {
+        match target {
+            TextBoxTarget::Find => Some(&mut self.find.find_box),
+            TextBoxTarget::Replace => Some(&mut self.find.replace_box),
+            TextBoxTarget::GotoLine => match &mut self.modal {
+                Some(ModalDialog::GotoLine { input, .. }) => Some(input),
+                _ => None,
+            },
+        }
     }
 
     fn build_tab_context_menu(&self, idx: usize) -> Vec<MenuEntry> {
@@ -1598,27 +2010,76 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                 t.show_line_numbers = show_ln;
                 Ok(())
             }
+            MenuAction::TextBoxCut
+            | MenuAction::TextBoxCopy
+            | MenuAction::TextBoxPaste
+            | MenuAction::TextBoxDelete
+            | MenuAction::TextBoxSelectAll => {
+                if let Some(target) = self.context_textbox {
+                    let hwnd = self.hwnd;
+                    if let Some(tb) = self.textbox_mut(target) {
+                        match action {
+                            MenuAction::TextBoxCut => {
+                                let s = tb.selected_str().to_owned();
+                                if !s.is_empty() {
+                                    let _ = copy(hwnd, &s);
+                                    tb.insert("");
+                                }
+                            }
+                            MenuAction::TextBoxCopy => {
+                                let s = tb.selected_str().to_owned();
+                                if !s.is_empty() {
+                                    let _ = copy(hwnd, &s);
+                                }
+                            }
+                            MenuAction::TextBoxPaste => {
+                                if let Ok(text) = paste(hwnd) {
+                                    tb.insert(&text);
+                                }
+                            }
+                            MenuAction::TextBoxDelete => tb.delete(false),
+                            MenuAction::TextBoxSelectAll => tb.select_all(),
+                            _ => {}
+                        }
+                    }
+                    if target == TextBoxTarget::Find {
+                        self.refresh_find_matches();
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
     fn handle_settings_click(&mut self, hit: SettingsHit) {
-        let a = &mut self.app.settings.appearance;
+        let ar = self.is_ar();
         match hit {
-            SettingsHit::None => return,
+            SettingsHit::None | SettingsHit::ScrollThumb | SettingsHit::ScrollTrack => return,
             SettingsHit::Back => self.settings.open = false,
             SettingsHit::ThemeLight => {
-                a.theme = ThemeMode::Light;
+                self.app.settings.appearance.theme = ThemeMode::Light;
                 self.apply_theme();
             }
             SettingsHit::ThemeDark => {
-                a.theme = ThemeMode::Dark;
+                self.app.settings.appearance.theme = ThemeMode::Dark;
                 self.apply_theme();
             }
             SettingsHit::ThemeSystem => {
-                a.theme = ThemeMode::System;
+                self.app.settings.appearance.theme = ThemeMode::System;
                 self.apply_theme();
             }
+            SettingsHit::LangSystem | SettingsHit::LangEnglish | SettingsHit::LangArabic => {
+                let tag = match hit {
+                    SettingsHit::LangEnglish => "en-US",
+                    SettingsHit::LangArabic => "ar-SA",
+                    _ => "System",
+                };
+                self.app.set_ui_language(tag);
+                self.status_cache = None;
+                self.view.invalidate_frame();
+            }
             SettingsHit::FontPrev | SettingsHit::FontNext => {
+                let a = &mut self.app.settings.appearance;
                 let cur = FONT_FAMILIES
                     .iter()
                     .position(|f| f.eq_ignore_ascii_case(&a.font_family))
@@ -1631,13 +2092,14 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                 a.font_family = FONT_FAMILIES[next].to_owned();
             }
             SettingsHit::FontDialog => {
-                choose_font(self.hwnd, a, self.dpi);
+                choose_font(self.hwnd, &mut self.app.settings.appearance, self.dpi);
             }
             SettingsHit::FontStyleRegular => {
-                a.font_style = FontStyle::Normal;
-                a.font_weight = 400;
+                self.app.settings.appearance.font_style = FontStyle::Normal;
+                self.app.settings.appearance.font_weight = 400;
             }
             SettingsHit::FontStyleItalic => {
+                let a = &mut self.app.settings.appearance;
                 a.font_style = if a.font_style == FontStyle::Italic {
                     FontStyle::Normal
                 } else {
@@ -1645,22 +2107,36 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                 };
             }
             SettingsHit::FontStyleBold => {
+                let a = &mut self.app.settings.appearance;
                 a.font_weight = if a.font_weight >= 600 { 400 } else { 700 };
             }
             SettingsHit::FontSizeMinus => {
+                let a = &mut self.app.settings.appearance;
                 a.font_size_pt = (a.font_size_pt - 1.0).clamp(8.0, 72.0);
             }
             SettingsHit::FontSizePlus => {
+                let a = &mut self.app.settings.appearance;
                 a.font_size_pt = (a.font_size_pt + 1.0).clamp(8.0, 72.0);
             }
             SettingsHit::ToggleWordWrap => self.app.settings.editor.word_wrap ^= true,
-            SettingsHit::ToggleStatusBar => a.show_status_bar ^= true,
+            SettingsHit::ToggleStatusBar => self.app.settings.appearance.show_status_bar ^= true,
             SettingsHit::StartupRestore => {
                 self.app.settings.tabs_and_session.startup_behavior =
                     StartupBehavior::RestorePreviousSession;
             }
             SettingsHit::StartupNewWindow => {
                 self.app.settings.tabs_and_session.startup_behavior = StartupBehavior::NewWindow;
+            }
+            SettingsHit::ClearSession => {
+                let _ = self.app.clear_session();
+                self.settings.update_status = Some(
+                    if ar {
+                        "تم مسح نسخ الاستعادة المحلية."
+                    } else {
+                        "Local session recovery copies cleared."
+                    }
+                    .to_owned(),
+                );
             }
             SettingsHit::OpenNewTab => {
                 self.app.settings.tabs_and_session.open_files_in = OpenFileBehavior::NewTab;
@@ -1689,8 +2165,22 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
             SettingsHit::ToggleMarkdown => {
                 self.app.settings.formatting.markdown_formatting_enabled ^= true;
             }
+            SettingsHit::CheckUpdates => {
+                self.settings.update_status = Some(
+                    if ar {
+                        "جارٍ التحقق من GitHub…"
+                    } else {
+                        "Checking GitHub for updates…"
+                    }
+                    .to_owned(),
+                );
+                self.manual_update_rx = Some(updates::check_once_async());
+            }
             SettingsHit::ResetDefaults => {
                 self.app.settings = AppSettings::default();
+                self.app.set_ui_language("System");
+                self.settings.update_status = None;
+                self.status_cache = None;
                 self.apply_theme();
             }
         }
@@ -1861,6 +2351,10 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                     anchor: ByteOffset(0),
                     active: ByteOffset(end),
                 };
+                self.preferred_x = None;
+                // Do not jump the viewport to the bottom on Ctrl+A or Edit -> Select all
+                self.skip_reveal = true;
+                self.view.reveal = false;
             }
             EditDelete => self.delete(false, false)?,
             EditInsertDateTime => self.app.insert_text(&timestamp())?,
@@ -1903,8 +2397,10 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                     let replace = self.find.replace_box.text.clone();
                     let q = self.find.build_query(false);
                     if cmd == SearchReplaceAll {
-                        self.app
-                            .replace_all(&q, &replace, &CancellationToken::none())?;
+                        let count =
+                            self.app
+                                .replace_all(&q, &replace, &CancellationToken::none())?;
+                        self.find.not_found = count == 0;
                     } else {
                         let selected = self.app.selection().ordered_range();
                         let found = self.app.search.find_next(
@@ -1916,14 +2412,19 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                         if found.is_some_and(|x| x.byte_range == selected) {
                             self.app.insert_text(&replace)?;
                         }
-                        self.app.find_query(&q, &CancellationToken::none())?;
+                        let next = self.app.find_query(&q, &CancellationToken::none())?;
+                        self.find.not_found = next.is_none();
                     }
+                    self.find_cache_key = None;
                 }
             }
             SearchCloseBar => {
                 self.modal = None;
                 self.find.open = false;
                 self.find_focused = false;
+                self.find_matches.clear();
+                self.find_all_ranges.clear();
+                self.find_cache_key = None;
             }
             SearchFindNext | SearchFindPrev => {
                 if self.find.find_box.text.is_empty() {
@@ -1932,8 +2433,17 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                     self.find_focused = true;
                 } else {
                     let q = self.find.build_query(cmd == SearchFindPrev);
-                    let res = self.app.find_query(&q, &CancellationToken::none())?;
-                    self.find.not_found = res.is_none();
+                    match self.app.find_query(&q, &CancellationToken::none()) {
+                        Ok(res) => {
+                            self.find.regex_error = false;
+                            self.find.not_found = res.is_none();
+                        }
+                        Err(e) if e.kind == ErrorKind::RegexSyntaxError => {
+                            self.find.regex_error = true;
+                            self.find.not_found = false;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             ViewOpenSettings => {
@@ -1943,7 +2453,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
             }
             HelpOpenAbout => {
                 self.modal = Some(ModalDialog::About {
-                    version: "v1.0.1".to_owned(),
+                    version: concat!("v", env!("CARGO_PKG_VERSION")).to_owned(),
                 });
             }
             ViewToggleWordWrap => self.app.settings.editor.word_wrap ^= true,
@@ -2006,12 +2516,34 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
         let sel = self.app.selection();
         let mut p = s.byte_to_line_utf16(sel.active).ok_or_else(invalid)?;
         let range = s.line_byte_range(p.line).ok_or_else(invalid)?;
+        let is_vertical = matches!(key, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT);
+        if is_vertical {
+            if self.preferred_x.is_none() {
+                self.preferred_x = self.view.pos_content_x(&s, p);
+            }
+        } else {
+            self.preferred_x = None;
+        }
+        let pref_x = self.preferred_x;
         let visual = if !ctrl && (sel.is_empty() || shift) {
             match key {
-                VK_UP => self.view.adjacent(&s, p, 0, -1),
-                VK_DOWN => self.view.adjacent(&s, p, 0, 1),
-                VK_LEFT => self.view.adjacent(&s, p, -1, 0),
-                VK_RIGHT => self.view.adjacent(&s, p, 1, 0),
+                VK_NEXT | VK_PRIOR
+                    if self.app.settings.editor.word_wrap && self.view.byte_scroll.is_some() =>
+                {
+                    let step = self.view.page_rows as i32 * if key == VK_NEXT { 1 } else { -1 };
+                    self.view
+                        .step_rows(&s, p.line.0, p.col.0, step)
+                        .and_then(|(line, col)| {
+                            s.line_utf16_to_byte(LineUtf16Pos {
+                                line: LineIndex(line),
+                                col: LineUtf16Col(col),
+                            })
+                        })
+                }
+                VK_UP => self.view.adjacent(&s, p, 0, -1, pref_x),
+                VK_DOWN => self.view.adjacent(&s, p, 0, 1, pref_x),
+                VK_LEFT => self.view.adjacent(&s, p, -1, 0, None),
+                VK_RIGHT => self.view.adjacent(&s, p, 1, 0, None),
                 _ => None,
             }
         } else {
@@ -2053,16 +2585,23 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                     } else {
                         1
                     };
-                    p.line.0 = if matches!(key, VK_UP | VK_PRIOR) {
+                    let moving_up = matches!(key, VK_UP | VK_PRIOR);
+                    p.line.0 = if moving_up {
                         p.line.0.saturating_sub(step)
                     } else {
                         (p.line.0 + step).min(s.line_count() - 1)
                     };
-                    let offset = s
-                        .line_utf16_to_byte(p)
-                        .or_else(|| s.line_byte_range(p.line).map(|r| r.end))
-                        .ok_or_else(invalid)?;
-                    s.clamp_to_valid_caret(offset, MoveBias::Backward)
+                    if let Some(tx) = pref_x
+                        && let Some(hit) = self.view.hit_line_at_x(&s, p.line.0, tx, moving_up)
+                    {
+                        hit
+                    } else {
+                        let offset = s
+                            .line_utf16_to_byte(p)
+                            .or_else(|| s.line_byte_range(p.line).map(|r| r.end))
+                            .ok_or_else(invalid)?;
+                        s.clamp_to_valid_caret(offset, MoveBias::Backward)
+                    }
                 }
             }
         };
@@ -2073,11 +2612,70 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
         Ok(())
     }
 
-    fn scroll(&mut self, line: i32) {
+    fn scroll(&mut self, delta: i32) {
         if let Ok(s) = self.app.snapshot() {
-            let n =
-                (line.max(0) as u32).min(s.line_count().saturating_sub(self.view.visible.max(1)));
-            self.app.tab_mut().top = n;
+            let wrap = self.app.settings.editor.word_wrap;
+            let tab = self.app.tab_mut();
+            if wrap {
+                if delta > 0 && s.line_count() > 1 && self.view.byte_scroll.is_none() {
+                    let max_top = s.line_count().saturating_sub(self.view.visible.max(1));
+                    if tab.top >= max_top && !self.view.content_overflows_v {
+                        return;
+                    }
+                }
+                if let Some((line, col)) = self.view.step_rows(&s, tab.top, tab.offset, delta) {
+                    if delta > 0 && s.line_count() > 1 && self.view.byte_scroll.is_none() {
+                        let max_top = s.line_count().saturating_sub(1);
+                        tab.top = line.min(max_top);
+                        tab.offset = col;
+                    } else {
+                        tab.top = line;
+                        tab.offset = col;
+                    }
+                }
+            } else {
+                tab.top = tab
+                    .top
+                    .saturating_add_signed(delta)
+                    .min(s.line_count().saturating_sub(self.view.visible.max(1)));
+            }
+            self.view.scroll_y = 0.;
+            self.view.reveal = false;
+            self.redraw();
+        }
+    }
+
+    fn drag_vertical(&mut self, frac: f32) {
+        if let Ok(s) = self.app.snapshot() {
+            let wrap = self.app.settings.editor.word_wrap;
+            let tab = self.app.tab_mut();
+            if self.view.byte_scroll.is_some() && wrap {
+                let byte = ByteOffset((frac as f64 * s.byte_len() as f64) as u64);
+                if let Some(pos) =
+                    s.byte_to_line_utf16(s.clamp_to_valid_caret(byte, MoveBias::Backward))
+                {
+                    tab.top = pos.line.0;
+                    tab.offset = pos.col.0;
+                    if frac >= 1.
+                        && let Some((line, col)) = self.view.step_rows(
+                            &s,
+                            tab.top,
+                            tab.offset,
+                            -(self.view.page_rows as i32),
+                        )
+                    {
+                        tab.top = line;
+                        tab.offset = col;
+                    }
+                }
+            } else {
+                let max_top = s.line_count().saturating_sub(self.view.visible.max(1));
+                tab.top = (frac * max_top as f32).round() as u32;
+                if wrap {
+                    tab.offset = 0;
+                }
+            }
+            self.view.scroll_y = 0.;
             self.view.reveal = false;
             self.redraw();
         }
@@ -2085,7 +2683,12 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
 
     fn scroll_h(&mut self, x: f32) {
         let max_x = (self.view.max_row_width - self.layout.editor_rect.w).max(0.0);
-        self.view.scroll_x = x.clamp(0.0, max_x);
+        let x = x.clamp(0.0, max_x);
+        let col = (x / self.view.advance) as u32;
+        let base = col.saturating_sub(128);
+        self.app.tab_mut().offset = base;
+        self.view.horizontal_base = base as f32 * self.view.advance;
+        self.view.scroll_x = x - self.view.horizontal_base;
         self.view.reveal = false;
         self.redraw();
     }
@@ -2138,17 +2741,13 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
         let Some(lp) = s.byte_to_line_utf16(pos) else {
             return Ok(());
         };
-        let Some(lr) = s.line_byte_range(lp.line) else {
-            return Ok(());
-        };
-        let start = word_boundary(&s, lp, true)
-            .unwrap_or(lr.start)
-            .max(lr.start);
-        let end = word_boundary(&s, lp, false).unwrap_or(lr.end).min(lr.end);
-        self.app.tab_mut().sel = Selection {
-            anchor: start,
-            active: end,
-        };
+        if let Some((start, end)) = word_range_at(&s, lp) {
+            self.app.tab_mut().sel = Selection {
+                anchor: start,
+                active: end,
+            };
+        }
+        self.preferred_x = None;
         Ok(())
     }
 
@@ -2179,6 +2778,15 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
             VK_END => tb.move_end(shift),
             VK_BACK => tb.backspace(ctrl),
             VK_DELETE => tb.delete(ctrl),
+            VK_Z if ctrl && shift => {
+                tb.redo();
+            }
+            VK_Y if ctrl => {
+                tb.redo();
+            }
+            VK_Z if ctrl => {
+                tb.undo();
+            }
             VK_A if ctrl => tb.select_all(),
             VK_C if ctrl => {
                 let s = tb.selected_str().to_owned();
@@ -2203,10 +2811,66 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
         true
     }
 
+    fn click_textbox(&mut self, target: TextBoxTarget, px: f32, extend: bool, dbl: bool) {
+        let s = self.layout.scale;
+        let rtl = self.layout.rtl;
+        let (rect, lpad, rpad, rtl_ui) = match target {
+            TextBoxTarget::Find => {
+                let fl = self.find.layout(self.layout.editor_rect, s, rtl);
+                let (lp, rp) = self.find.find_box_pads(&fl, s, rtl);
+                (fl.find_input, lp, rp, rtl)
+            }
+            TextBoxTarget::Replace => {
+                let fl = self.find.layout(self.layout.editor_rect, s, rtl);
+                (fl.replace_input, 0.0, 0.0, rtl)
+            }
+            TextBoxTarget::GotoLine => {
+                let Some(modal) = &self.modal else {
+                    return;
+                };
+                let (_, input_rect, _) = modal.layout(self.layout.w, self.layout.h, s, rtl);
+                (input_rect, 0.0, 0.0, false)
+            }
+        };
+        let dw = self.view.dw.clone();
+        let idx = match target {
+            TextBoxTarget::Find => {
+                self.find
+                    .find_box
+                    .hit_test_x(&dw, rect, &self.fonts, s, lpad, rpad, rtl_ui, px)
+            }
+            TextBoxTarget::Replace => {
+                self.find
+                    .replace_box
+                    .hit_test_x(&dw, rect, &self.fonts, s, lpad, rpad, rtl_ui, px)
+            }
+            TextBoxTarget::GotoLine => {
+                if let Some(ModalDialog::GotoLine { input, .. }) = &self.modal {
+                    input.hit_test_x(&dw, rect, &self.fonts, s, lpad, rpad, rtl_ui, px)
+                } else {
+                    return;
+                }
+            }
+        };
+        if let Some(tb) = self.textbox_mut(target) {
+            if dbl {
+                tb.select_word_at(idx);
+            } else {
+                tb.caret = idx;
+                if !extend {
+                    tb.anchor = idx;
+                }
+            }
+        }
+        self.view.blink = true;
+        self.redraw();
+    }
+
     fn confirm_modal_action(&mut self, hit: ModalHit) -> EditorResult<()> {
         let Some(modal) = self.modal.take() else {
             return Ok(());
         };
+        let ar = self.is_ar();
         match modal {
             ModalDialog::GotoLine {
                 mut input,
@@ -2219,10 +2883,15 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                     }
                     _ => {
                         input.select_all();
+                        let msg = if ar {
+                            format!("أدخل رقمًا بين 1 و {max_line}")
+                        } else {
+                            format!("Enter a number between 1 and {max_line}")
+                        };
                         self.modal = Some(ModalDialog::GotoLine {
                             input,
                             max_line,
-                            error: Some(format!("Enter a number between 1 and {max_line}")),
+                            error: Some(msg),
                         });
                     }
                 },
@@ -2264,6 +2933,11 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
                 ModalHit::Cancel | ModalHit::Backdrop => {}
                 _ => {}
             },
+            ModalDialog::UpdateAvailable { .. } => {
+                if hit == ModalHit::Primary {
+                    updates::open_release_page(self.hwnd);
+                }
+            }
             ModalDialog::Alert { .. } | ModalDialog::About { .. } => {}
         }
         Ok(())
@@ -2274,6 +2948,12 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
             FindHit::ToggleReplace => {
                 self.find.show_replace ^= true;
                 self.find_focused = true;
+            }
+            FindHit::ClearFind => {
+                self.find.find_box.clear();
+                self.find.focus = FindFocus::FindInput;
+                self.find_focused = true;
+                self.find_cache_key = None;
             }
             FindHit::FindInput => {
                 self.find.focus = FindFocus::FindInput;
@@ -2287,14 +2967,358 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
             FindHit::FindPrev => self.command(SearchFindPrev)?,
             FindHit::ReplaceOne => self.command(SearchReplaceCurrent)?,
             FindHit::ReplaceAll => self.command(SearchReplaceAll)?,
-            FindHit::ToggleCase => self.find.case_sensitive ^= true,
-            FindHit::ToggleWholeWord => self.find.whole_word ^= true,
-            FindHit::ToggleRegex => self.find.regex ^= true,
+            FindHit::ToggleCase => {
+                self.find.case_sensitive ^= true;
+                self.find_cache_key = None;
+            }
+            FindHit::ToggleWholeWord => {
+                self.find.whole_word ^= true;
+                self.find_cache_key = None;
+            }
+            FindHit::ToggleRegex => {
+                self.find.regex ^= true;
+                self.find_cache_key = None;
+            }
             FindHit::ToggleWrap => self.find.wrap_around ^= true,
             FindHit::Close => self.command(SearchCloseBar)?,
             FindHit::Card | FindHit::None => {}
         }
         Ok(())
+    }
+
+    fn stop_autoscroll(&mut self) {
+        if self.autoscroll_active {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_AUTOSCROLL);
+            }
+            self.autoscroll_active = false;
+        }
+    }
+
+    fn start_autoscroll(&mut self) {
+        if !self.autoscroll_active {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_AUTOSCROLL, 40, None);
+            }
+            self.autoscroll_active = true;
+        }
+    }
+
+    fn scroll_settings_by(&mut self, delta_px: f32) {
+        let area = Rect::new(
+            0.0,
+            self.layout.title_h,
+            self.layout.w,
+            (self.layout.h - self.layout.title_h).max(1.0),
+        );
+        let geom = self
+            .settings
+            .build_geometry(area, self.layout.scale, self.layout.rtl);
+        self.settings.scroll_y = (self.settings.scroll_y + delta_px).clamp(0.0, geom.max_scroll);
+        self.redraw();
+    }
+
+    fn scroll_markdown_by(&mut self, delta_px: f32) {
+        let view_h = (self.layout.editor_bottom - self.layout.editor_top).max(1.0);
+        let max_scroll = (self.view.md_content_height - view_h).max(0.0);
+        self.md_scroll = (self.md_scroll + delta_px).clamp(0.0, max_scroll);
+        self.redraw();
+    }
+
+    fn handle_left_button_down(&mut self, px: f32, py: f32) -> Option<EditorResult<()>> {
+        let h = self.hwnd;
+        unsafe {
+            let _ = SetFocus(Some(h));
+        }
+
+        // 1. Modal captures click first
+        if let Some(modal) = &self.modal {
+            let mh = modal.hit_test(
+                self.layout.w,
+                self.layout.h,
+                self.layout.scale,
+                self.layout.rtl,
+                px,
+                py,
+            );
+            match mh {
+                ModalHit::Primary | ModalHit::Secondary | ModalHit::Cancel => {
+                    self.modal_pressed = mh;
+                    self.drag = DragMode::PressModal(mh);
+                    unsafe {
+                        SetCapture(h);
+                    }
+                    self.redraw();
+                }
+                ModalHit::Backdrop => {
+                    let res = self.confirm_modal_action(ModalHit::Backdrop);
+                    if let Err(e) = res {
+                        self.alert(e);
+                    }
+                    self.refresh();
+                }
+                ModalHit::Input => {
+                    self.click_textbox(TextBoxTarget::GotoLine, px, down(VK_SHIFT), false);
+                    self.drag = DragMode::SelectTextBox {
+                        target: TextBoxTarget::GotoLine,
+                    };
+                    unsafe {
+                        SetCapture(h);
+                    }
+                }
+                ModalHit::Card | ModalHit::None => {}
+            }
+            return None;
+        }
+
+        // 2. Dismiss popup unless clicking the menu bar item that toggles it
+        let hit = self.layout.hit_test(px, py);
+        if self.popup.is_open() {
+            if let HitTarget::Menu(i) = hit {
+                self.open_menu_bar(i);
+                return None;
+            }
+            self.popup.close();
+            self.redraw();
+            return None;
+        }
+
+        // 3. Top chrome & status bar buttons
+        match hit {
+            HitTarget::CaptionMin
+            | HitTarget::CaptionMax
+            | HitTarget::CaptionClose
+            | HitTarget::NewTab
+            | HitTarget::TabClose(_)
+            | HitTarget::TabScrollLeft
+            | HitTarget::TabScrollRight
+            | HitTarget::SettingsButton
+            | HitTarget::StatusLnCol => {
+                self.pressed = hit;
+                self.drag = DragMode::PressChrome(hit);
+                unsafe {
+                    SetCapture(h);
+                }
+                self.redraw();
+                return None;
+            }
+            HitTarget::Tab(idx) => {
+                self.settings.open = false;
+                self.hide_preview();
+                self.app.activate(idx);
+                self.find_focused = false;
+                self.preferred_x = None;
+                self.drag = DragMode::ReorderTab {
+                    index: idx,
+                    start_x: px as i32,
+                };
+                unsafe {
+                    SetCapture(h);
+                }
+                return Some(Ok(()));
+            }
+            HitTarget::Menu(i) => {
+                self.open_menu_bar(i);
+                return None;
+            }
+            HitTarget::StatusZoom => {
+                self.open_context_menu(
+                    PopupOrigin::StatusZoom,
+                    self.layout.status_zoom.x as i32,
+                    self.layout.editor_bottom as i32 - 2,
+                    true,
+                );
+                return None;
+            }
+            HitTarget::StatusLineEnding => {
+                self.open_context_menu(
+                    PopupOrigin::StatusEol,
+                    self.layout.status_eol.x as i32,
+                    self.layout.editor_bottom as i32 - 2,
+                    true,
+                );
+                return None;
+            }
+            HitTarget::StatusEncoding => {
+                self.open_context_menu(
+                    PopupOrigin::StatusEncoding,
+                    self.layout.status_enc.x as i32,
+                    self.layout.editor_bottom as i32 - 2,
+                    true,
+                );
+                return None;
+            }
+            HitTarget::StatusMode => {
+                self.open_context_menu(
+                    PopupOrigin::StatusMode,
+                    self.layout.status_mode.x as i32,
+                    self.layout.editor_bottom as i32 - 2,
+                    true,
+                );
+                return None;
+            }
+            _ => {}
+        }
+
+        // 4. Settings view click & drag scrollbar
+        if self.settings.open {
+            let area = Rect::new(
+                0.0,
+                self.layout.title_h,
+                self.layout.w,
+                (self.layout.h - self.layout.title_h).max(0.0),
+            );
+            let geom = self
+                .settings
+                .build_geometry(area, self.layout.scale, self.layout.rtl);
+            let sh = self
+                .settings
+                .hit_test(area, self.layout.scale, self.layout.rtl, px, py);
+            match sh {
+                SettingsHit::ScrollThumb => {
+                    self.drag = DragMode::SettingsScroll {
+                        grab_offset: (py - geom.vscroll_thumb.y) as i32,
+                    };
+                    unsafe {
+                        SetCapture(h);
+                    }
+                    self.redraw();
+                }
+                SettingsHit::ScrollTrack => {
+                    let page = (area.h - 56.0 * self.layout.scale).max(80.0) * 0.85;
+                    let dir = if py < geom.vscroll_thumb.y {
+                        -page
+                    } else {
+                        page
+                    };
+                    self.scroll_settings_by(dir);
+                }
+                SettingsHit::None => {}
+                other => {
+                    self.settings.pressed = other;
+                    self.drag = DragMode::PressSettings(other);
+                    unsafe {
+                        SetCapture(h);
+                    }
+                    self.redraw();
+                }
+            }
+            return None;
+        }
+
+        // 5. Floating Find/Replace bar click & TextBox selection
+        if self.find.open {
+            let fh = self.find.hit_test(
+                self.layout.editor_rect,
+                self.layout.scale,
+                self.layout.rtl,
+                px,
+                py,
+            );
+            if fh != FindHit::None {
+                match fh {
+                    FindHit::FindInput => {
+                        self.find.focus = FindFocus::FindInput;
+                        self.find_focused = true;
+                        self.click_textbox(TextBoxTarget::Find, px, down(VK_SHIFT), false);
+                        self.drag = DragMode::SelectTextBox {
+                            target: TextBoxTarget::Find,
+                        };
+                        unsafe {
+                            SetCapture(h);
+                        }
+                    }
+                    FindHit::ReplaceInput => {
+                        self.find.focus = FindFocus::ReplaceInput;
+                        self.find_focused = true;
+                        self.click_textbox(TextBoxTarget::Replace, px, down(VK_SHIFT), false);
+                        self.drag = DragMode::SelectTextBox {
+                            target: TextBoxTarget::Replace,
+                        };
+                        unsafe {
+                            SetCapture(h);
+                        }
+                    }
+                    FindHit::Card => {}
+                    btn => {
+                        self.find.pressed = btn;
+                        self.drag = DragMode::PressFind(btn);
+                        unsafe {
+                            SetCapture(h);
+                        }
+                        self.redraw();
+                    }
+                }
+                return None;
+            }
+        }
+
+        // 6. Scrollbars & Editor canvas
+        match hit {
+            HitTarget::VScrollThumb => {
+                self.drag = DragMode::VScroll {
+                    grab_offset: (py - self.layout.vscroll_thumb.y) as i32,
+                };
+                unsafe {
+                    SetCapture(h);
+                }
+                None
+            }
+            HitTarget::VScrollTrack => {
+                let page = self.view.page_rows as i32;
+                let dir = if py < self.layout.vscroll_thumb.y {
+                    -page
+                } else {
+                    page
+                };
+                self.scroll(dir);
+                None
+            }
+            HitTarget::HScrollThumb => {
+                self.drag = DragMode::HScroll {
+                    grab_offset: (px - self.layout.hscroll_thumb.x) as i32,
+                };
+                unsafe {
+                    SetCapture(h);
+                }
+                None
+            }
+            HitTarget::HScrollTrack => {
+                let page = (self.layout.editor_rect.w * 0.8).max(40.0);
+                let dir = if px < self.layout.hscroll_thumb.x {
+                    -page
+                } else {
+                    page
+                };
+                self.scroll_h(self.view.horizontal_base + self.view.scroll_x + dir);
+                None
+            }
+            HitTarget::Editor if self.preview.is_none() && self.md_blocks.is_none() => {
+                self.find_focused = false;
+                self.preferred_x = None;
+                let is_triple = self.click_streak == 2
+                    && self
+                        .last_click_time
+                        .is_some_and(|t| t.elapsed().as_millis() <= 500)
+                    && (px as i32 - self.last_click_pos.0).abs() <= 6
+                    && (py as i32 - self.last_click_pos.1).abs() <= 6;
+                if is_triple {
+                    self.click_streak = 0;
+                    Some(self.select_line_at(px as i32, py as i32))
+                } else {
+                    self.click_streak = 1;
+                    self.last_click_time = Some(Instant::now());
+                    self.last_click_pos = (px as i32, py as i32);
+                    self.drag = DragMode::SelectText;
+                    self.drag_mouse_pos = (px as i32, py as i32);
+                    unsafe {
+                        SetCapture(h);
+                    }
+                    Some(self.click_editor(px as i32, py as i32, down(VK_SHIFT)))
+                }
+            }
+            _ => None,
+        }
     }
 }
 
@@ -2311,8 +3335,44 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
             self.pending = None;
         }
 
-        // Custom frameless Windows 11 titlebar geometry
+        // Custom frameless Windows 11 titlebar geometry & popup dismissal
         match m {
+            WM_GETMINMAXINFO => {
+                unsafe {
+                    let info = &mut *(l.0 as *mut MINMAXINFO);
+                    let dpi = GetDpiForWindow(h).max(96) as i32;
+                    info.ptMinTrackSize.x = (440 * dpi) / 96;
+                    info.ptMinTrackSize.y = (280 * dpi) / 96;
+                    let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        let work = mi.rcWork;
+                        let full = mi.rcMonitor;
+                        info.ptMaxPosition.x = work.left - full.left;
+                        info.ptMaxPosition.y = work.top - full.top;
+                        info.ptMaxSize.x = work.right - work.left;
+                        info.ptMaxSize.y = work.bottom - work.top;
+                    }
+                }
+                return handled;
+            }
+            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_ENTERSIZEMOVE | WM_MOVE => {
+                if self.popup.is_open() {
+                    self.popup.close();
+                    self.redraw();
+                }
+                return None;
+            }
+            WM_ACTIVATEAPP if w.0 == 0 => {
+                if self.popup.is_open() {
+                    self.popup.close();
+                    self.redraw();
+                }
+                return None;
+            }
             WM_NCCALCSIZE if w.0 != 0 => {
                 unsafe {
                     let params = &mut *(l.0 as *mut NCCALCSIZE_PARAMS);
@@ -2390,6 +3450,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                         self.layout.w,
                         self.layout.h,
                         self.layout.scale,
+                        self.layout.rtl,
                         pt.x as f32,
                         pt.y as f32,
                     ) == ModalHit::Input
@@ -2474,6 +3535,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_QUERYENDSESSION => {
+                self.record_window_placement();
                 return Some(LRESULT(
                     (self.app.checkpoint().unwrap_or(false)
                         || self
@@ -2515,7 +3577,57 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                 }
                 Ok(())
             }
-            WM_SIZE => Ok(()),
+            WM_SIZE => {
+                if self.popup.is_open() {
+                    self.popup.close();
+                }
+                if self.settings.open {
+                    let area = Rect::new(
+                        0.0,
+                        self.layout.title_h,
+                        self.w as f32,
+                        (self.h as f32 - self.layout.title_h).max(1.0),
+                    );
+                    self.settings
+                        .clamp_scroll(area, self.layout.scale, self.layout.rtl);
+                }
+                Ok(())
+            }
+            WM_TIMER if w.0 == TIMER_AUTOSCROLL => {
+                if self.drag == DragMode::SelectText {
+                    let (mx, my) = self.drag_mouse_pos;
+                    let er = self.layout.editor_rect;
+                    let mut scrolled = false;
+                    if (my as f32) < er.y {
+                        let lines = (((er.y - my as f32) / 24.0).ceil() as i32).clamp(1, 6);
+                        self.scroll(-lines);
+                        scrolled = true;
+                    } else if (my as f32) > er.y + er.h {
+                        let lines =
+                            (((my as f32 - (er.y + er.h)) / 24.0).ceil() as i32).clamp(1, 6);
+                        self.scroll(lines);
+                        scrolled = true;
+                    }
+                    if !self.app.settings.editor.word_wrap {
+                        if (mx as f32) < er.x + 8.0 {
+                            self.scroll_h(self.view.horizontal_base + self.view.scroll_x - 36.0);
+                            scrolled = true;
+                        } else if (mx as f32) > er.x + er.w - 8.0 {
+                            self.scroll_h(self.view.horizontal_base + self.view.scroll_x + 36.0);
+                            scrolled = true;
+                        }
+                    }
+                    if scrolled {
+                        let cx = mx.clamp(er.x as i32, (er.x + er.w) as i32);
+                        let cy = my.clamp(er.y as i32, (er.y + er.h - 2.0) as i32);
+                        let _ = self.click_editor(cx, cy, true);
+                        self.redraw();
+                    }
+                } else {
+                    self.stop_autoscroll();
+                }
+                return handled;
+            }
             WM_TIMER => {
                 match self.worker.poll() {
                     Ok(true) => self.redraw(),
@@ -2524,7 +3636,66 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                     }
                     _ => {}
                 }
-                if unsafe { GetFocus() } == h {
+                // Check background update notifications (show clean Fluent modal, never blocking MessageBox)
+                if self.modal.is_none()
+                    && unsafe { GetForegroundWindow() } == h
+                    && let Some(rx) = &self.update_rx
+                    && let Ok(tag) = rx.try_recv()
+                {
+                    self.modal = Some(ModalDialog::UpdateAvailable { tag });
+                    self.redraw();
+                }
+                if let Some(rx) = &self.manual_update_rx
+                    && let Ok(res) = rx.try_recv()
+                {
+                    self.manual_update_rx = None;
+                    let ar = self.is_ar();
+                    match res {
+                        updates::ManualCheckResult::UpdateAvailable(tag) => {
+                            self.settings.update_status = Some(if ar {
+                                format!("يتوفر الإصدار {tag} على GitHub.")
+                            } else {
+                                format!("Update {tag} is available on GitHub.")
+                            });
+                            self.modal = Some(ModalDialog::UpdateAvailable { tag });
+                        }
+                        updates::ManualCheckResult::UpToDate => {
+                            self.settings.update_status = Some(
+                                if ar {
+                                    concat!(
+                                        "أنت تستخدم أحدث إصدار (v",
+                                        env!("CARGO_PKG_VERSION"),
+                                        ")."
+                                    )
+                                } else {
+                                    concat!(
+                                        "You are up to date (v",
+                                        env!("CARGO_PKG_VERSION"),
+                                        ")."
+                                    )
+                                }
+                                .to_owned(),
+                            );
+                        }
+                        updates::ManualCheckResult::OfflineOrFailed => {
+                            self.settings.update_status = Some(
+                                if ar {
+                                    "تعذّر التحقق من التحديثات (غير متصل)."
+                                } else {
+                                    "Could not check for updates (offline)."
+                                }
+                                .to_owned(),
+                            );
+                        }
+                    }
+                    self.redraw();
+                }
+                let has_blinking_caret = unsafe { GetFocus() } == h
+                    && !self.settings.open
+                    && self.preview.is_none()
+                    && self.md_blocks.is_none()
+                    && self.modal.as_ref().is_none_or(|m| m.has_text_input());
+                if has_blinking_caret {
                     self.view.blink ^= true;
                     self.redraw();
                 }
@@ -2562,30 +3733,24 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                 let key = VIRTUAL_KEY(w.0 as u16);
                 let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
 
-                // 1. Open popup menu handles keyboard first
+                // 1. Open popup menu handles keyboard first (with working submenus & RTL!)
                 if self.popup.is_open() {
-                    if key == VK_ESCAPE {
-                        self.popup.close();
-                        self.redraw();
-                        return handled;
-                    }
-                    if matches!(key, VK_LEFT | VK_RIGHT)
-                        && let Some(PopupOrigin::MenuBar(i)) = self.popup.origin
-                    {
-                        let next = if key == VK_RIGHT {
-                            (i + 1) % 3
-                        } else {
-                            (i + 2) % 3
-                        };
-                        self.open_menu_bar(next);
-                        return handled;
-                    }
-                    if let Some(act) = self.popup.handle_key(key) {
-                        let res = self.execute_menu_action(act);
-                        if let Err(e) = res {
-                            self.alert(e);
+                    match self.popup.handle_key(key) {
+                        PopupKeyOutcome::Activated(act) => {
+                            if let Err(e) = self.execute_menu_action(act) {
+                                self.alert(e);
+                            }
+                            self.refresh();
                         }
-                        self.refresh();
+                        PopupKeyOutcome::SwitchMenu(dir) => {
+                            if let Some(PopupOrigin::MenuBar(i)) = self.popup.origin {
+                                let next = ((i as isize + dir).rem_euclid(3)) as usize;
+                                self.open_menu_bar(next);
+                            }
+                        }
+                        PopupKeyOutcome::Close | PopupKeyOutcome::Consumed => {
+                            self.redraw();
+                        }
                     }
                     return handled;
                 }
@@ -2605,6 +3770,25 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                         self.refresh();
                         return handled;
                     }
+                    if matches!(self.modal, Some(ModalDialog::ConfirmSave { .. })) {
+                        match key {
+                            VK_S => {
+                                if let Err(e) = self.confirm_modal_action(ModalHit::Primary) {
+                                    self.alert(e);
+                                }
+                                self.refresh();
+                                return handled;
+                            }
+                            VK_D | VK_N => {
+                                if let Err(e) = self.confirm_modal_action(ModalHit::Secondary) {
+                                    self.alert(e);
+                                }
+                                self.refresh();
+                                return handled;
+                            }
+                            _ => return handled,
+                        }
+                    }
                     if let Some(ModalDialog::GotoLine { input, .. }) = &mut self.modal {
                         let mut tb = std::mem::take(input);
                         let used = self.handle_textbox_key(&mut tb, key);
@@ -2619,7 +3803,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                 }
 
                 // 3. Alt+F / Alt+E / Alt+V mnemonics open Fluent menus
-                if alt && !ctrl {
+                if alt && !ctrl && !self.settings.open {
                     match key {
                         VK_F => {
                             self.open_menu_bar(0);
@@ -2637,16 +3821,74 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                     }
                 }
 
-                // 4. Settings view Esc returns to editor
+                // 4. Settings view keyboard navigation (Esc + Up/Down/PageUp/PageDown/Home/End)
                 if self.settings.open {
+                    let s = self.layout.scale;
+                    let page = (self.layout.h - self.layout.title_h - 56.0 * s).max(120.0) * 0.85;
+                    match key {
+                        VK_ESCAPE => {
+                            self.settings.open = false;
+                            self.refresh();
+                        }
+                        VK_UP => self.scroll_settings_by(-48.0 * s),
+                        VK_DOWN => self.scroll_settings_by(48.0 * s),
+                        VK_PRIOR => self.scroll_settings_by(-page),
+                        VK_NEXT => self.scroll_settings_by(page),
+                        VK_HOME => {
+                            self.settings.scroll_y = 0.0;
+                            self.redraw();
+                        }
+                        VK_END => self.scroll_settings_by(100_000.0),
+                        _ => {}
+                    }
+                    return handled;
+                }
+
+                // 4b. Markdown preview & Print preview block document edits while supporting scroll/Esc
+                if self.md_blocks.is_some() {
+                    let s = self.layout.scale;
+                    let page =
+                        (self.layout.editor_bottom - self.layout.editor_top).max(120.0) * 0.85;
+                    match key {
+                        VK_ESCAPE => {
+                            self.hide_preview();
+                            self.refresh();
+                        }
+                        VK_UP => self.scroll_markdown_by(-48.0 * s),
+                        VK_DOWN => self.scroll_markdown_by(48.0 * s),
+                        VK_PRIOR => self.scroll_markdown_by(-page),
+                        VK_NEXT => self.scroll_markdown_by(page),
+                        VK_HOME => {
+                            self.md_scroll = 0.0;
+                            self.redraw();
+                        }
+                        VK_END => self.scroll_markdown_by(100_000.0),
+                        _ if ctrl && matches!(key, VK_W | VK_N | VK_O | VK_TAB) => {
+                            if let Some(c) = shortcut(key, ctrl, shift, alt) {
+                                if let Err(e) = self.command(c) {
+                                    self.alert(e);
+                                }
+                                self.refresh();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return handled;
+                }
+                if self.preview.is_some() {
                     if key == VK_ESCAPE {
-                        self.settings.open = false;
+                        self.hide_preview();
+                        self.refresh();
+                    } else if ctrl && key == VK_P {
+                        if let Err(e) = self.command(FilePrint) {
+                            self.alert(e);
+                        }
                         self.refresh();
                     }
                     return handled;
                 }
 
-                // 5. Floating Find/Replace bar keyboard handling
+                // 5. Floating Find/Replace bar keyboard handling (STRICTLY isolated — never leaks into editor!)
                 if self.find.open && self.find_focused {
                     match key {
                         VK_ESCAPE => {
@@ -2690,20 +3932,39 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                             self.refresh();
                             return handled;
                         }
+                        VK_UP | VK_DOWN => {
+                            let cmd = if key == VK_UP {
+                                SearchFindPrev
+                            } else {
+                                SearchFindNext
+                            };
+                            if !self.find.find_box.text.is_empty() {
+                                if let Err(e) = self.command(cmd) {
+                                    self.alert(e);
+                                }
+                                self.refresh();
+                            }
+                            return handled;
+                        }
                         _ if ctrl
-                            && matches!(key, VK_F | VK_H | VK_S | VK_W | VK_N | VK_O | VK_G) =>
+                            && matches!(
+                                key,
+                                VK_F | VK_H | VK_S | VK_W | VK_N | VK_O | VK_G | VK_TAB
+                            ) =>
                         {
-                            // Fall through to global shortcut
+                            // Explicit safe global shortcuts pass through
                         }
                         _ => {
                             let mut tb = std::mem::take(self.find.active_box_mut());
                             let used = self.handle_textbox_key(&mut tb, key);
                             *self.find.active_box_mut() = tb;
                             if used {
+                                self.find_cache_key = None;
                                 self.refresh_find_matches();
                                 self.redraw();
-                                return handled;
                             }
+                            // Consume ALL other keys (Ctrl+Z/Y/F5/PageUp/etc.) so nothing ever leaks to the document!
+                            return handled;
                         }
                     }
                 }
@@ -2738,23 +3999,35 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                 let committed = self.ime_result()?;
                 self.input = Input::default();
                 self.pending = None;
+                self.preferred_x = None;
                 if let Some(ModalDialog::GotoLine { input, .. }) = &mut self.modal {
                     input.insert(&committed);
                     Ok(())
+                } else if self.modal.is_some()
+                    || self.settings.open
+                    || self.preview.is_some()
+                    || self.md_blocks.is_some()
+                {
+                    return handled;
                 } else if self.find.open && self.find_focused {
                     self.find.active_box_mut().insert(&committed);
-                    Ok(())
-                } else if !self.settings.open {
-                    self.app.insert_text(&committed)
+                    self.find_cache_key = None;
+                    self.refresh_find_matches();
+                    self.redraw();
+                    return handled;
                 } else {
-                    Ok(())
+                    self.app.insert_text(&committed)
                 }
             }
             WM_CHAR => {
                 let Some(c) = self.input.push(w.0 as u16) else {
                     return handled;
                 };
-                if self.popup.is_open() || self.settings.open {
+                if self.popup.is_open()
+                    || self.settings.open
+                    || self.preview.is_some()
+                    || self.md_blocks.is_some()
+                {
                     return handled;
                 }
                 if let Some(ModalDialog::GotoLine { input, error, .. }) = &mut self.modal {
@@ -2773,17 +4046,52 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                     if !c.is_control() && c != '\u{7f}' {
                         let mut buf = [0u8; 4];
                         self.find.active_box_mut().insert(c.encode_utf8(&mut buf));
+                        self.find_cache_key = None;
                         self.refresh_find_matches();
                         self.redraw();
                     }
                     return handled;
                 }
+                self.preferred_x = None;
                 if c == '\r' {
-                    self.app
-                        .metadata()
-                        .and_then(|m| self.app.insert_text(eol(m.line_ending).as_str()))
+                    let nl = self
+                        .app
+                        .tab()
+                        .pending_eol
+                        .or_else(|| self.app.metadata().ok().map(|m| eol(m.line_ending)))
+                        .unwrap_or(LineEndingKind::Crlf)
+                        .as_str();
+                    let mut insert = String::from(nl);
+                    // Preserve leading indentation automatically in code mode
+                    if self.app.tab().language.is_some()
+                        && self.app.settings.developer.auto_indent
+                        && let Ok(snap) = self.app.snapshot()
+                        && let Some(pos) =
+                            snap.byte_to_line_utf16(self.app.selection().ordered_range().start)
+                        && let Some(lr) = snap.line_byte_range(pos.line)
+                    {
+                        let end = lr.end.min(self.app.selection().ordered_range().start);
+                        let mut line_bytes = Vec::new();
+                        if snap.read_bytes(lr.start..end, &mut line_bytes).is_ok()
+                            && let Ok(prefix) = std::str::from_utf8(&line_bytes)
+                        {
+                            let indent: String = prefix
+                                .chars()
+                                .take_while(|ch| *ch == ' ' || *ch == '\t')
+                                .collect();
+                            insert.push_str(&indent);
+                        }
+                    }
+                    self.app.insert_text(&insert)
                 } else if c == '\t' {
-                    self.app.insert_text("\t")
+                    if self.app.tab().language.is_some()
+                        && self.app.settings.developer.insert_spaces
+                    {
+                        let n = self.app.settings.developer.tab_size.clamp(1, 16) as usize;
+                        self.app.insert_text(&" ".repeat(n))
+                    } else {
+                        self.app.insert_text("\t")
+                    }
                 } else if c.is_control() || c == '\u{7f}' {
                     return handled;
                 } else {
@@ -2796,35 +4104,51 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
             }
             WM_MOUSEWHEEL => {
                 let delta = (w.0 >> 16) as i16;
+                // Mouse wheel over titlebar tab strip scrolls overflowing tabs smoothly!
+                if !self.layout.focus_mode && self.modal.is_none() {
+                    let mut pt = POINT {
+                        x: (l.0 & 0xffff) as i16 as i32,
+                        y: (l.0 >> 16) as i16 as i32,
+                    };
+                    unsafe {
+                        let _ = ScreenToClient(h, &mut pt);
+                    }
+                    if pt.y >= 0
+                        && (pt.y as f32) < self.layout.title_h
+                        && self.app.tab_count() > self.layout.tab_visible_slots
+                    {
+                        let max_scroll = self
+                            .app
+                            .tab_count()
+                            .saturating_sub(self.layout.tab_visible_slots);
+                        self.tab_scroll = if delta > 0 {
+                            self.tab_scroll.saturating_sub(1)
+                        } else {
+                            (self.tab_scroll + 1).min(max_scroll)
+                        };
+                        self.recompute_layout();
+                        self.redraw();
+                        return handled;
+                    }
+                }
                 if self.settings.open {
-                    let area = Rect::new(
-                        0.0,
-                        self.layout.title_h,
-                        self.layout.w,
-                        (self.layout.h - self.layout.title_h).max(1.0),
-                    );
-                    let geom = self.settings.build_geometry(area, self.layout.scale);
-                    let max_scroll =
-                        (geom.content_height - (area.h - 56.0 * self.layout.scale)).max(0.0);
                     let step = if delta > 0 { -48.0 } else { 48.0 } * self.layout.scale;
-                    self.settings.scroll_y = (self.settings.scroll_y + step).clamp(0.0, max_scroll);
-                    self.redraw();
+                    self.scroll_settings_by(step);
                     return handled;
                 }
                 if self.md_blocks.is_some() {
                     let step = if delta > 0 { -48.0 } else { 48.0 } * self.layout.scale;
-                    self.md_scroll = (self.md_scroll + step).max(0.0);
-                    self.redraw();
+                    self.scroll_markdown_by(step);
                     return handled;
                 }
                 if down(VK_CONTROL) {
                     self.command(if delta > 0 { ViewZoomIn } else { ViewZoomOut })
                 } else if down(VK_SHIFT) && !self.app.settings.editor.word_wrap {
                     let step = if delta > 0 { -60.0 } else { 60.0 } * self.layout.scale;
-                    self.scroll_h(self.view.scroll_x + step);
+                    self.scroll_h(self.view.horizontal_base + self.view.scroll_x + step);
                     return handled;
                 } else {
-                    self.scroll(self.app.tab().top as i32 + if delta > 0 { -3 } else { 3 });
+                    self.scroll(if delta > 0 { -3 } else { 3 });
                     return handled;
                 }
             }
@@ -2832,7 +4156,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                 let delta = (w.0 >> 16) as i16;
                 if !self.app.settings.editor.word_wrap && !self.settings.open {
                     let step = if delta > 0 { 60.0 } else { -60.0 } * self.layout.scale;
-                    self.scroll_h(self.view.scroll_x + step);
+                    self.scroll_h(self.view.horizontal_base + self.view.scroll_x + step);
                 }
                 return handled;
             }
@@ -2854,10 +4178,24 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
 
                 match self.drag {
                     DragMode::SelectText => {
-                        let res = self.click_editor(px as i32, py as i32, true);
-                        if res.is_ok() {
-                            self.refresh();
+                        self.drag_mouse_pos = (px as i32, py as i32);
+                        let er = self.layout.editor_rect;
+                        let outside_v = py < er.y || py > er.y + er.h;
+                        let outside_h = !self.app.settings.editor.word_wrap
+                            && (px < er.x + 8.0 || px > er.x + er.w - 8.0);
+                        if outside_v || outside_h {
+                            self.start_autoscroll();
+                        } else {
+                            self.stop_autoscroll();
                         }
+                        if self.click_editor(px as i32, py as i32, true).is_ok() {
+                            self.view.blink = true;
+                            self.redraw();
+                        }
+                        return handled;
+                    }
+                    DragMode::SelectTextBox { target } => {
+                        self.click_textbox(target, px, true, false);
                         return handled;
                     }
                     DragMode::VScroll { grab_offset } => {
@@ -2865,9 +4203,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                         let thumb = self.layout.vscroll_thumb;
                         let span = (track.h - thumb.h).max(1.0);
                         let frac = ((py - grab_offset as f32 - track.y) / span).clamp(0.0, 1.0);
-                        let total = self.app.metadata().map_or(1, |m| m.line_count);
-                        let max_top = total.saturating_sub(self.view.visible.max(1));
-                        self.scroll((frac * max_top as f32).round() as i32);
+                        self.drag_vertical(frac);
                         return handled;
                     }
                     DragMode::HScroll { grab_offset } => {
@@ -2877,6 +4213,23 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                         let frac = ((px - grab_offset as f32 - track.x) / span).clamp(0.0, 1.0);
                         let max_x = (self.view.max_row_width - self.layout.editor_rect.w).max(0.0);
                         self.scroll_h(frac * max_x);
+                        return handled;
+                    }
+                    DragMode::SettingsScroll { grab_offset } => {
+                        let area = Rect::new(
+                            0.0,
+                            self.layout.title_h,
+                            self.layout.w,
+                            (self.layout.h - self.layout.title_h).max(1.0),
+                        );
+                        let geom =
+                            self.settings
+                                .build_geometry(area, self.layout.scale, self.layout.rtl);
+                        let span = (geom.vscroll_track.h - geom.vscroll_thumb.h).max(1.0);
+                        let frac = ((py - grab_offset as f32 - geom.vscroll_track.y) / span)
+                            .clamp(0.0, 1.0);
+                        self.settings.scroll_y = frac * geom.max_scroll;
+                        self.redraw();
                         return handled;
                     }
                     DragMode::ReorderTab { index, start_x } => {
@@ -2894,13 +4247,82 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                         }
                         return handled;
                     }
+                    DragMode::PressChrome(orig) => {
+                        let cur = self.layout.hit_test(px, py);
+                        let next = if cur == orig { orig } else { HitTarget::None };
+                        if next != self.pressed {
+                            self.pressed = next;
+                            self.redraw();
+                        }
+                        return handled;
+                    }
+                    DragMode::PressFind(orig) => {
+                        let cur = self.find.hit_test(
+                            self.layout.editor_rect,
+                            self.layout.scale,
+                            self.layout.rtl,
+                            px,
+                            py,
+                        );
+                        let next = if cur == orig { orig } else { FindHit::None };
+                        if next != self.find.pressed {
+                            self.find.pressed = next;
+                            self.redraw();
+                        }
+                        return handled;
+                    }
+                    DragMode::PressSettings(orig) => {
+                        let area = Rect::new(
+                            0.0,
+                            self.layout.title_h,
+                            self.layout.w,
+                            (self.layout.h - self.layout.title_h).max(0.0),
+                        );
+                        let cur = self.settings.hit_test(
+                            area,
+                            self.layout.scale,
+                            self.layout.rtl,
+                            px,
+                            py,
+                        );
+                        let next = if cur == orig { orig } else { SettingsHit::None };
+                        if next != self.settings.pressed {
+                            self.settings.pressed = next;
+                            self.redraw();
+                        }
+                        return handled;
+                    }
+                    DragMode::PressModal(orig) => {
+                        let cur = self.modal.as_ref().map_or(ModalHit::None, |m| {
+                            m.hit_test(
+                                self.layout.w,
+                                self.layout.h,
+                                self.layout.scale,
+                                self.layout.rtl,
+                                px,
+                                py,
+                            )
+                        });
+                        let next = if cur == orig { orig } else { ModalHit::None };
+                        if next != self.modal_pressed {
+                            self.modal_pressed = next;
+                            self.redraw();
+                        }
+                        return handled;
+                    }
                     DragMode::None => {}
                 }
 
                 let mut dirty = false;
                 if let Some(modal) = &self.modal {
-                    let mh =
-                        modal.hit_test(self.layout.w, self.layout.h, self.layout.scale, px, py);
+                    let mh = modal.hit_test(
+                        self.layout.w,
+                        self.layout.h,
+                        self.layout.scale,
+                        self.layout.rtl,
+                        px,
+                        py,
+                    );
                     if mh != self.modal_hover {
                         self.modal_hover = mh;
                         dirty = true;
@@ -2910,7 +4332,6 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                     if hit != self.hover {
                         self.hover = hit;
                         dirty = true;
-                        // Smoothly switch top-level menu on hover while a menu bar popup is open
                         if let HitTarget::Menu(i) = hit
                             && let Some(PopupOrigin::MenuBar(cur)) = self.popup.origin
                             && cur != i
@@ -2926,7 +4347,13 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                             self.layout.w,
                             (self.layout.h - self.layout.title_h).max(0.0),
                         );
-                        let sh = self.settings.hit_test(area, self.layout.scale, px, py);
+                        let sh = self.settings.hit_test(
+                            area,
+                            self.layout.scale,
+                            self.layout.rtl,
+                            px,
+                            py,
+                        );
                         if sh != self.settings.hover {
                             self.settings.hover = sh;
                             dirty = true;
@@ -2972,291 +4399,288 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
             WM_RBUTTONUP => {
                 let px = (l.0 & 0xffff) as i16 as i32;
                 let py = (l.0 >> 16) as i16 as i32;
-                if self.modal.is_some() || self.settings.open {
+                // TextBox context menu in Go to line modal
+                if let Some(modal) = &self.modal {
+                    if modal.hit_test(
+                        self.layout.w,
+                        self.layout.h,
+                        self.layout.scale,
+                        self.layout.rtl,
+                        px as f32,
+                        py as f32,
+                    ) == ModalHit::Input
+                    {
+                        self.context_textbox = Some(TextBoxTarget::GotoLine);
+                        self.open_context_menu(PopupOrigin::ContextTextBox, px, py, false);
+                    }
                     return handled;
+                }
+                if self.settings.open {
+                    return handled;
+                }
+                // TextBox context menu inside Find / Replace bar (never leak through to Editor!)
+                if self.find.open {
+                    let fh = self.find.hit_test(
+                        self.layout.editor_rect,
+                        self.layout.scale,
+                        self.layout.rtl,
+                        px as f32,
+                        py as f32,
+                    );
+                    match fh {
+                        FindHit::FindInput => {
+                            self.find.focus = FindFocus::FindInput;
+                            self.find_focused = true;
+                            self.context_textbox = Some(TextBoxTarget::Find);
+                            self.open_context_menu(PopupOrigin::ContextTextBox, px, py, false);
+                            return handled;
+                        }
+                        FindHit::ReplaceInput => {
+                            self.find.focus = FindFocus::ReplaceInput;
+                            self.find_focused = true;
+                            self.context_textbox = Some(TextBoxTarget::Replace);
+                            self.open_context_menu(PopupOrigin::ContextTextBox, px, py, false);
+                            return handled;
+                        }
+                        FindHit::None => {}
+                        _ => return handled,
+                    }
                 }
                 match self.layout.hit_test(px as f32, py as f32) {
                     HitTarget::Tab(idx) | HitTarget::TabClose(idx) => {
-                        self.open_context_menu(PopupOrigin::ContextTab(idx), px, py);
+                        self.open_context_menu(PopupOrigin::ContextTab(idx), px, py, false);
                     }
-                    HitTarget::Editor => {
-                        self.open_context_menu(PopupOrigin::ContextEditor, px, py);
+                    HitTarget::Editor if self.preview.is_none() && self.md_blocks.is_none() => {
+                        self.open_context_menu(PopupOrigin::ContextEditor, px, py, false);
                     }
                     _ => {}
                 }
                 return handled;
             }
             WM_LBUTTONDBLCLK => {
-                let px = (l.0 & 0xffff) as i16 as i32;
-                let py = (l.0 >> 16) as i16 as i32;
+                let px = (l.0 & 0xffff) as i16 as f32;
+                let py = (l.0 >> 16) as i16 as f32;
+                // Double-click word selection in Modal or Find/Replace TextBox
+                if let Some(modal) = &self.modal
+                    && modal.hit_test(
+                        self.layout.w,
+                        self.layout.h,
+                        self.layout.scale,
+                        self.layout.rtl,
+                        px,
+                        py,
+                    ) == ModalHit::Input
+                {
+                    self.click_textbox(TextBoxTarget::GotoLine, px, false, true);
+                    return handled;
+                }
+                if self.modal.is_none() && !self.settings.open && self.find.open {
+                    let fh = self.find.hit_test(
+                        self.layout.editor_rect,
+                        self.layout.scale,
+                        self.layout.rtl,
+                        px,
+                        py,
+                    );
+                    if fh != FindHit::None {
+                        match fh {
+                            FindHit::FindInput => {
+                                self.find.focus = FindFocus::FindInput;
+                                self.find_focused = true;
+                                self.click_textbox(TextBoxTarget::Find, px, false, true);
+                                return handled;
+                            }
+                            FindHit::ReplaceInput => {
+                                self.find.focus = FindFocus::ReplaceInput;
+                                self.find_focused = true;
+                                self.click_textbox(TextBoxTarget::Replace, px, false, true);
+                                return handled;
+                            }
+                            _ => {
+                                if let Some(res) = self.handle_left_button_down(px, py) {
+                                    if let Err(e) = res {
+                                        self.alert(e);
+                                    }
+                                    self.refresh();
+                                }
+                                return handled;
+                            }
+                        }
+                    }
+                }
                 if self.modal.is_none()
                     && !self.settings.open
                     && self.preview.is_none()
                     && self.md_blocks.is_none()
-                    && self.layout.hit_test(px as f32, py as f32) == HitTarget::Editor
+                    && self.layout.hit_test(px, py) == HitTarget::Editor
                 {
                     self.click_streak = 2;
                     self.last_click_time = Some(Instant::now());
-                    self.last_click_pos = (px, py);
-                    self.select_word_at(px, py)
+                    self.last_click_pos = (px as i32, py as i32);
+                    self.select_word_at(px as i32, py as i32)
+                } else if let Some(res) = self.handle_left_button_down(px, py) {
+                    res
                 } else {
                     return handled;
                 }
             }
             WM_LBUTTONDOWN => {
-                unsafe {
-                    let _ = SetFocus(Some(h));
-                }
                 let px = (l.0 & 0xffff) as i16 as f32;
                 let py = (l.0 >> 16) as i16 as f32;
+                if let Some(res) = self.handle_left_button_down(px, py) {
+                    res
+                } else {
+                    return handled;
+                }
+            }
+            WM_LBUTTONUP => {
+                let px = (l.0 & 0xffff) as i16 as f32;
+                let py = (l.0 >> 16) as i16 as f32;
+                let prev_drag = self.drag;
+                self.drag = DragMode::None;
+                self.pressed = HitTarget::None;
+                self.find.pressed = FindHit::None;
+                self.settings.pressed = SettingsHit::None;
+                self.modal_pressed = ModalHit::None;
+                self.stop_autoscroll();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
 
-                // Modal captures click first
-                if let Some(modal) = &self.modal {
-                    let mh =
-                        modal.hit_test(self.layout.w, self.layout.h, self.layout.scale, px, py);
-                    match mh {
-                        ModalHit::Primary
-                        | ModalHit::Secondary
-                        | ModalHit::Cancel
-                        | ModalHit::Backdrop => {
-                            let res = self.confirm_modal_action(mh);
-                            if let Err(e) = res {
+                match prev_drag {
+                    DragMode::PressChrome(orig) => {
+                        if self.layout.hit_test(px, py) == orig {
+                            match orig {
+                                HitTarget::CaptionMin => {
+                                    unsafe {
+                                        let _ = ShowWindow(h, SW_MINIMIZE);
+                                    }
+                                    return handled;
+                                }
+                                HitTarget::CaptionMax => {
+                                    unsafe {
+                                        let cmd = if IsZoomed(h).as_bool() {
+                                            SW_RESTORE
+                                        } else {
+                                            SW_MAXIMIZE
+                                        };
+                                        let _ = ShowWindow(h, cmd);
+                                    }
+                                    return handled;
+                                }
+                                HitTarget::CaptionClose => self.command(WindowClose),
+                                HitTarget::NewTab => {
+                                    self.settings.open = false;
+                                    self.hide_preview();
+                                    self.command(FileNewTab)
+                                }
+                                HitTarget::TabClose(idx) => self.prompt_close_tab(idx),
+                                HitTarget::TabScrollLeft => {
+                                    self.tab_scroll = self.tab_scroll.saturating_sub(1);
+                                    self.recompute_layout();
+                                    self.redraw();
+                                    return handled;
+                                }
+                                HitTarget::TabScrollRight => {
+                                    let max_s = self
+                                        .app
+                                        .tab_count()
+                                        .saturating_sub(self.layout.tab_visible_slots);
+                                    self.tab_scroll = (self.tab_scroll + 1).min(max_s);
+                                    self.recompute_layout();
+                                    self.redraw();
+                                    return handled;
+                                }
+                                HitTarget::SettingsButton => self.command(ViewOpenSettings),
+                                HitTarget::StatusLnCol => self.command(EditGotoLine),
+                                _ => {
+                                    self.redraw();
+                                    return handled;
+                                }
+                            }
+                        } else {
+                            self.redraw();
+                            return handled;
+                        }
+                    }
+                    DragMode::PressFind(orig) => {
+                        let cur = self.find.hit_test(
+                            self.layout.editor_rect,
+                            self.layout.scale,
+                            self.layout.rtl,
+                            px,
+                            py,
+                        );
+                        if cur == orig {
+                            if let Err(e) = self.handle_find_click(orig) {
                                 self.alert(e);
                             }
                             self.refresh();
+                        } else {
+                            self.redraw();
                         }
-                        ModalHit::Input | ModalHit::Card | ModalHit::None => {}
-                    }
-                    return handled;
-                }
-
-                // Dismiss popup unless clicking the menu bar item that toggles it
-                let hit = self.layout.hit_test(px, py);
-                if self.popup.is_open() {
-                    if let HitTarget::Menu(i) = hit {
-                        self.open_menu_bar(i);
                         return handled;
                     }
-                    self.popup.close();
-                    self.redraw();
-                    return handled;
-                }
-
-                self.pressed = hit;
-
-                // Top chrome hits (work even while Settings or Find is open!)
-                match hit {
-                    HitTarget::CaptionMin => {
-                        unsafe {
-                            let _ = ShowWindow(h, SW_MINIMIZE);
+                    DragMode::PressSettings(orig) => {
+                        let area = Rect::new(
+                            0.0,
+                            self.layout.title_h,
+                            self.layout.w,
+                            (self.layout.h - self.layout.title_h).max(0.0),
+                        );
+                        let cur = self.settings.hit_test(
+                            area,
+                            self.layout.scale,
+                            self.layout.rtl,
+                            px,
+                            py,
+                        );
+                        if cur == orig {
+                            self.handle_settings_click(orig);
+                        } else {
+                            self.redraw();
                         }
-                        self.pressed = HitTarget::None;
                         return handled;
                     }
-                    HitTarget::CaptionMax => {
-                        unsafe {
-                            let cmd = if IsZoomed(h).as_bool() {
-                                SW_RESTORE
-                            } else {
-                                SW_MAXIMIZE
-                            };
-                            let _ = ShowWindow(h, cmd);
-                        }
-                        self.pressed = HitTarget::None;
-                        return handled;
-                    }
-                    HitTarget::CaptionClose => {
-                        self.pressed = HitTarget::None;
-                        self.command(WindowClose)
-                    }
-                    HitTarget::NewTab => {
-                        self.pressed = HitTarget::None;
-                        self.settings.open = false;
-                        self.hide_preview();
-                        self.command(FileNewTab)
-                    }
-                    HitTarget::TabClose(idx) => {
-                        self.pressed = HitTarget::None;
-                        self.prompt_close_tab(idx)
-                    }
-                    HitTarget::Tab(idx) => {
-                        self.settings.open = false;
-                        self.hide_preview();
-                        self.app.activate(idx);
-                        self.find_focused = false;
-                        self.drag = DragMode::ReorderTab {
-                            index: idx,
-                            start_x: px as i32,
-                        };
-                        unsafe {
-                            SetCapture(h);
-                        }
-                        Ok(())
-                    }
-                    HitTarget::Menu(i) => {
-                        self.pressed = HitTarget::None;
-                        self.open_menu_bar(i);
-                        return handled;
-                    }
-                    HitTarget::SettingsButton => {
-                        self.pressed = HitTarget::None;
-                        self.command(ViewOpenSettings)
-                    }
-                    HitTarget::StatusLnCol => {
-                        self.pressed = HitTarget::None;
-                        self.command(EditGotoLine)
-                    }
-                    HitTarget::StatusZoom => {
-                        self.pressed = HitTarget::None;
-                        self.open_context_menu(
-                            PopupOrigin::StatusZoom,
-                            self.layout.status_zoom.x as i32,
-                            self.layout.editor_bottom as i32,
-                        );
-                        return handled;
-                    }
-                    HitTarget::StatusLineEnding => {
-                        self.pressed = HitTarget::None;
-                        self.open_context_menu(
-                            PopupOrigin::StatusEol,
-                            self.layout.status_eol.x as i32,
-                            self.layout.editor_bottom as i32,
-                        );
-                        return handled;
-                    }
-                    HitTarget::StatusEncoding => {
-                        self.pressed = HitTarget::None;
-                        self.open_context_menu(
-                            PopupOrigin::StatusEncoding,
-                            self.layout.status_enc.x as i32,
-                            self.layout.editor_bottom as i32,
-                        );
-                        return handled;
-                    }
-                    HitTarget::StatusMode => {
-                        self.pressed = HitTarget::None;
-                        self.open_context_menu(
-                            PopupOrigin::StatusMode,
-                            self.layout.status_mode.x as i32,
-                            self.layout.editor_bottom as i32,
-                        );
-                        return handled;
-                    }
-                    _ => {
-                        // Settings view click
-                        if self.settings.open {
-                            let area = Rect::new(
-                                0.0,
-                                self.layout.title_h,
+                    DragMode::PressModal(orig) => {
+                        let cur = self.modal.as_ref().map_or(ModalHit::None, |m| {
+                            m.hit_test(
                                 self.layout.w,
-                                (self.layout.h - self.layout.title_h).max(0.0),
-                            );
-                            let sh = self.settings.hit_test(area, self.layout.scale, px, py);
-                            self.handle_settings_click(sh);
-                            self.pressed = HitTarget::None;
-                            return handled;
-                        }
-                        // Floating Find/Replace bar click
-                        if self.find.open {
-                            let fh = self.find.hit_test(
-                                self.layout.editor_rect,
+                                self.layout.h,
                                 self.layout.scale,
                                 self.layout.rtl,
                                 px,
                                 py,
-                            );
-                            if fh != FindHit::None {
-                                self.pressed = HitTarget::None;
-                                let res = self.handle_find_click(fh);
-                                if let Err(e) = res {
-                                    self.alert(e);
-                                }
-                                self.refresh();
-                                return handled;
+                            )
+                        });
+                        if cur == orig {
+                            if let Err(e) = self.confirm_modal_action(orig) {
+                                self.alert(e);
                             }
+                            self.refresh();
+                        } else {
+                            self.redraw();
                         }
-                        // Scrollbar clicks
-                        match hit {
-                            HitTarget::VScrollThumb => {
-                                self.drag = DragMode::VScroll {
-                                    grab_offset: (py - self.layout.vscroll_thumb.y) as i32,
-                                };
-                                unsafe {
-                                    SetCapture(h);
-                                }
-                                return handled;
-                            }
-                            HitTarget::VScrollTrack => {
-                                let page = self.view.visible.max(1) as i32;
-                                let dir = if py < self.layout.vscroll_thumb.y {
-                                    -page
-                                } else {
-                                    page
-                                };
-                                self.scroll(self.app.tab().top as i32 + dir);
-                                return handled;
-                            }
-                            HitTarget::HScrollThumb => {
-                                self.drag = DragMode::HScroll {
-                                    grab_offset: (px - self.layout.hscroll_thumb.x) as i32,
-                                };
-                                unsafe {
-                                    SetCapture(h);
-                                }
-                                return handled;
-                            }
-                            HitTarget::HScrollTrack => {
-                                let page = (self.layout.editor_rect.w * 0.8).max(40.0);
-                                let dir = if px < self.layout.hscroll_thumb.x {
-                                    -page
-                                } else {
-                                    page
-                                };
-                                self.scroll_h(self.view.scroll_x + dir);
-                                return handled;
-                            }
-                            HitTarget::Editor
-                                if self.preview.is_none() && self.md_blocks.is_none() =>
-                            {
-                                self.find_focused = false;
-                                // Triple-click detection selects entire line
-                                let is_triple = self.click_streak == 2
-                                    && self
-                                        .last_click_time
-                                        .is_some_and(|t| t.elapsed().as_millis() <= 500)
-                                    && (px as i32 - self.last_click_pos.0).abs() <= 6
-                                    && (py as i32 - self.last_click_pos.1).abs() <= 6;
-                                if is_triple {
-                                    self.click_streak = 0;
-                                    self.select_line_at(px as i32, py as i32)
-                                } else {
-                                    self.click_streak = 1;
-                                    self.last_click_time = Some(Instant::now());
-                                    self.last_click_pos = (px as i32, py as i32);
-                                    self.drag = DragMode::SelectText;
-                                    unsafe {
-                                        SetCapture(h);
-                                    }
-                                    self.click_editor(px as i32, py as i32, down(VK_SHIFT))
-                                }
-                            }
-                            _ => Ok(()),
-                        }
+                        return handled;
+                    }
+                    DragMode::SelectText => {
+                        self.refresh_find_matches();
+                        self.redraw();
+                        return handled;
+                    }
+                    _ => {
+                        self.redraw();
+                        return handled;
                     }
                 }
-            }
-            WM_LBUTTONUP => {
-                self.drag = DragMode::None;
-                self.pressed = HitTarget::None;
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
-                self.redraw();
-                return handled;
             }
             WM_CAPTURECHANGED => {
                 self.drag = DragMode::None;
                 self.pressed = HitTarget::None;
+                self.find.pressed = FindHit::None;
+                self.settings.pressed = SettingsHit::None;
+                self.modal_pressed = ModalHit::None;
+                self.stop_autoscroll();
                 return None;
             }
             _ => return None,
@@ -3274,6 +4698,60 @@ mod tests {
     use super::*;
     use notepad_core::CoreEngine;
     use notepad_features::{CatalogLocalization, FeatureMarkdown, FeatureSearchEngine};
+
+    #[test]
+    fn megabyte_line_scrolls_to_end() {
+        let mut app = UiApp::new(
+            CoreEngine::new(),
+            CatalogLocalization::new("en-US", "en-US").unwrap(),
+            FeatureSearchEngine,
+            AppSettings::default(),
+        );
+        let path = std::env::temp_dir().join(format!("long line {}.txt", std::process::id()));
+        let text = format!("{}END", "x".repeat(1024 * 1024 - 3));
+        std::fs::write(&path, &text).unwrap();
+        app.open(&path).unwrap();
+        app.pump(true, |shell| {
+            let snap = shell.app.snapshot().unwrap();
+            assert_eq!(snap.byte_len(), 1048576);
+            assert!(shell.view.byte_scroll.is_some());
+            shell.scroll(3);
+            shell.paint().unwrap();
+            assert!(shell.app.tab().offset > 100);
+            shell.scroll(-3);
+            assert_eq!(shell.app.tab().offset, 0);
+            shell.drag_vertical(0.5);
+            shell.paint().unwrap();
+            assert_eq!(shell.app.tab().offset, 524288);
+            shell.drag_vertical(1.);
+            shell.paint().unwrap();
+            assert!(shell.app.tab().offset > 1_000_000);
+            shell.navigate(VK_END, false, true).unwrap();
+            shell.refresh();
+            shell.paint().unwrap();
+            assert_eq!(shell.app.selection().active, ByteOffset(1048576));
+            assert!(shell.view.caret.is_some());
+            shell.command(EditSelectAll).unwrap();
+            assert_eq!(shell.app.selected_text().unwrap(), text);
+
+            shell.app.settings.editor.word_wrap = false;
+            shell.navigate(VK_HOME, false, true).unwrap();
+            shell.refresh();
+            shell.paint().unwrap();
+            shell.scroll_h(shell.view.max_row_width);
+            shell.paint().unwrap();
+            assert!(shell.app.tab().offset > 1_000_000);
+            let area = shell.layout.editor_rect;
+            assert_eq!(
+                shell
+                    .view
+                    .hit(&snap, (area.x + area.w - 1.) as i32, (area.y + 18.) as i32),
+                Some(ByteOffset(1048576))
+            );
+        })
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn checkpoints_shutdown() {
@@ -3456,6 +4934,162 @@ mod tests {
             let st = shell.app.status_data().unwrap();
             assert!(!st.line_col.contains(['\u{2068}', '\u{2069}']));
             assert!(!st.chars.contains(['\u{2068}', '\u{2069}']));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn regression_find_isolation_word_select_preferred_x_and_chrome_bounds() {
+        let mut app = UiApp::new(
+            CoreEngine::new(),
+            CatalogLocalization::new("en-US", "en-US").unwrap(),
+            FeatureSearchEngine,
+            AppSettings::default(),
+        )
+        .with_markdown(FeatureMarkdown::default());
+        app.insert_text("hello   world\r\n\r\nhello   again\r\nfoo bar foo baz")
+            .unwrap();
+        app.pump(true, |shell| {
+            // 1. Undo/Redo state accuracy
+            assert!(shell.app.can_undo());
+            assert!(!shell.app.can_redo());
+
+            // 2. Double-click word selection selects ONLY "hello", never trailing spaces or next word
+            let snap = shell.app.snapshot().unwrap();
+            let (s, e) = word_range_at(
+                &snap,
+                LineUtf16Pos {
+                    line: LineIndex(0),
+                    col: LineUtf16Col(2),
+                },
+            )
+            .unwrap();
+            assert_eq!((s.0, e.0), (0, 5));
+            let (ws, we) = word_range_at(
+                &snap,
+                LineUtf16Pos {
+                    line: LineIndex(0),
+                    col: LineUtf16Col(9),
+                },
+            )
+            .unwrap();
+            assert_eq!((ws.0, we.0), (8, 13));
+
+            // 3. Caret Up/Down preserves preferred horizontal X across blank line
+            shell.paint().unwrap();
+            let col9 = snap
+                .line_utf16_to_byte(LineUtf16Pos {
+                    line: LineIndex(0),
+                    col: LineUtf16Col(9),
+                })
+                .unwrap();
+            shell.app.select(Selection::caret(col9)).unwrap();
+            shell.paint().unwrap();
+            shell.navigate(VK_DOWN, false, false).unwrap();
+            assert_eq!(
+                snap.byte_to_line_utf16(shell.app.selection().active)
+                    .unwrap()
+                    .line
+                    .0,
+                1
+            );
+            shell.navigate(VK_DOWN, false, false).unwrap();
+            let p2 = snap
+                .byte_to_line_utf16(shell.app.selection().active)
+                .unwrap();
+            assert_eq!(p2.line.0, 2);
+            assert!(
+                p2.col.0 >= 7,
+                "expected preserved column >= 7, got {}",
+                p2.col.0
+            );
+
+            // 4. Find bar keyboard isolation + TextBox undo + invalid regex sets error flag (no modal!)
+            let rev_before = shell.app.metadata().unwrap().revision;
+            shell.command(SearchOpenFind).unwrap();
+            shell.find.find_box.set("foo");
+            shell.find.find_box.insert("X");
+            assert_eq!(shell.find.find_box.text, "fooX");
+            assert!(shell.find.find_box.undo());
+            assert_eq!(shell.find.find_box.text, "foo");
+            // Pressing F5 while Find is focused MUST NOT insert timestamp into the editor!
+            shell.message(WM_KEYDOWN, WPARAM(VK_F5.0 as usize), LPARAM(0));
+            assert_eq!(shell.app.metadata().unwrap().revision, rev_before);
+
+            shell.find.regex = true;
+            shell.find.find_box.set("(unclosed");
+            shell.find_cache_key = None;
+            shell.refresh_find_matches();
+            assert!(shell.find.regex_error);
+            assert!(shell.modal.is_none());
+            shell.command(SearchFindNext).unwrap();
+            assert!(shell.find.regex_error);
+            assert!(shell.modal.is_none());
+
+            // 5. Bounded single-pass search returns exact matches + truncation flag
+            let q = SearchQuery {
+                pattern: "foo".into(),
+                mode: SearchMode::PlainText,
+                case_sensitive: false,
+                whole_word: false,
+                wrap_around: false,
+                direction: SearchDirection::Forward,
+            };
+            let (hits, trunc) = shell
+                .app
+                .search
+                .find_bounded(&snap, &q, 1, &CancellationToken::none())
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(trunc);
+
+            // 6. Preview mode blocks WM_CHAR from editing hidden document
+            shell.command(SearchCloseBar).unwrap();
+            shell
+                .command(MarkdownSetViewMode(MarkdownViewMode::Preview))
+                .unwrap();
+            let rev_preview = shell.app.metadata().unwrap().revision;
+            shell.message(WM_CHAR, WPARAM('Z' as usize), LPARAM(0));
+            assert_eq!(shell.app.metadata().unwrap().revision, rev_preview);
+            shell.hide_preview();
+
+            // 7. Pending EOL is honored on Enter before save
+            shell.app.set_line_ending(LineEndingKind::Lf).unwrap();
+            let len_before = shell.app.snapshot().unwrap().byte_len();
+            shell.message(WM_CHAR, WPARAM('\r' as usize), LPARAM(0));
+            assert_eq!(shell.app.snapshot().unwrap().byte_len(), len_before + 1);
+
+            // 8. Select All does not jump viewport to bottom even across refresh() + paint()
+            shell.app.tab_mut().top = 0;
+            shell.command(EditSelectAll).unwrap();
+            shell.refresh();
+            shell.paint().unwrap();
+            assert_eq!(shell.app.tab().top, 0);
+
+            // 9. Find matches stay populated across viewport jumps (never dropped by old tab.top)
+            shell.command(SearchOpenFind).unwrap();
+            shell.find.regex = false;
+            shell.find.find_box.set("hello");
+            shell.find_cache_key = None;
+            shell.app.tab_mut().top = 3;
+            shell.refresh_find_matches();
+            assert!(shell.find_matches.iter().any(|m| m.0 == 0));
+
+            // 10. Narrow window & 15 tabs never overlap caption buttons or status bar segments
+            let labels = shell.menu_labels();
+            let st = shell.cached_status();
+            let sc = ScrollState::default();
+            let narrow = ChromeLayout::compute(
+                440, 280, 96, false, false, true, 15, 14, 0, &labels, &st, &sc, false,
+            );
+            assert!(narrow.tab_scroll_left.w > 0.0);
+            assert!(narrow.tab_scroll_right.w > 0.0);
+            if narrow.new_tab_rect.w > 0.0 {
+                assert!(narrow.new_tab_rect.x + narrow.new_tab_rect.w <= narrow.min_rect.x + 0.5);
+            }
+            if narrow.status_chars.w > 0.0 && narrow.status_zoom.w > 0.0 {
+                assert!(narrow.status_chars.x + narrow.status_chars.w <= narrow.status_zoom.x);
+            }
         })
         .unwrap();
     }

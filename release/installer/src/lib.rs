@@ -12,7 +12,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
+    RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{Interface, PCWSTR, PWSTR};
@@ -25,9 +25,63 @@ pub const UNINSTALL_REG_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyNotepad";
 pub const OPEN_WITH_APP_SUBKEY: &str = r"Software\Classes\Applications\RustyNotepad.exe";
 
+const EDIT_VERB: &str = r"Software\Classes\*\shell\RustyNotepad";
+fn notify_shell() {
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+}
+
+const REGISTERED: &str = r"Software\RegisteredApplications";
+const CAPS: &str = r"Software\RustyNotepad\Capabilities";
+const PROG_KEY: &str = r"Software\Classes\RustyNotepad.Text";
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    ".txt", ".md", ".log", ".json", ".xml", ".yaml", ".yml", ".rs", ".c", ".cpp", ".h", ".cs",
-    ".py", ".js", ".ts", ".html", ".css", ".java", ".sql", ".ps1", ".sh",
+    ".txt",
+    ".md",
+    ".log",
+    ".json",
+    ".xml",
+    ".yaml",
+    ".yml",
+    ".rs",
+    ".c",
+    ".cpp",
+    ".h",
+    ".cs",
+    ".py",
+    ".js",
+    ".ts",
+    ".html",
+    ".css",
+    ".java",
+    ".sql",
+    ".ps1",
+    ".sh",
+    ".ini",
+    ".cfg",
+    ".conf",
+    ".csv",
+    ".tsv",
+    ".toml",
+    ".bat",
+    ".cmd",
+    ".htm",
+    ".jsx",
+    ".tsx",
+    ".env",
+    ".tex",
+    ".rst",
+    ".srt",
+    ".vtt",
+    ".lua",
+    ".go",
+    ".php",
+    ".hpp",
+    ".properties",
+    ".jsonl",
+    ".markdown",
+    ".text",
 ];
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -208,10 +262,39 @@ pub fn register_open_with(install_dir: &Path) -> Result<(), String> {
         None,
         &cmd,
     )?;
+    reg_set_sz(PROG_KEY, None, "Rusty Notepad document")?;
+    reg_set_sz(
+        &format!(r"{PROG_KEY}\DefaultIcon"),
+        None,
+        &format!(r#""{exe_str}",0"#),
+    )?;
+    reg_set_sz(&format!(r"{PROG_KEY}\shell\open\command"), None, &cmd)?;
+    reg_set_sz(
+        &format!(r"{PROG_KEY}\Application"),
+        Some("ApplicationName"),
+        APP_DISPLAY_NAME,
+    )?;
+    reg_set_sz(CAPS, Some("ApplicationName"), APP_DISPLAY_NAME)?;
+    reg_set_sz(
+        CAPS,
+        Some("ApplicationDescription"),
+        "Edit text files, logs, configuration and source code.",
+    )?;
+    reg_set_sz(CAPS, Some("ApplicationIcon"), &format!(r#""{exe_str}",0"#))?;
     let supported_key = format!(r"{OPEN_WITH_APP_SUBKEY}\SupportedTypes");
     for ext in SUPPORTED_EXTENSIONS {
+        reg_set_sz(
+            &format!(r"{CAPS}\FileAssociations"),
+            Some(ext),
+            "RustyNotepad.Text",
+        )?;
         reg_set_sz(&supported_key, Some(ext), "")?;
     }
+    reg_set_sz(EDIT_VERB, None, "Open with Rusty Notepad")?;
+    reg_set_sz(EDIT_VERB, Some("Icon"), &format!(r#""{exe_str}",0"#))?;
+    reg_set_sz(&format!(r"{EDIT_VERB}\command"), None, &cmd)?;
+    reg_set_sz(REGISTERED, Some(APP_DISPLAY_NAME), CAPS)?;
+    notify_shell();
     Ok(())
 }
 
@@ -253,10 +336,24 @@ pub fn register_uninstall_entry(
 }
 
 pub fn unregister_all_hkcu() {
-    for key in [UNINSTALL_REG_SUBKEY, OPEN_WITH_APP_SUBKEY] {
+    unsafe {
+        let _ = RegDeleteKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(to_wide(REGISTERED).as_ptr()),
+            PCWSTR(to_wide(APP_DISPLAY_NAME).as_ptr()),
+        );
+    }
+    for key in [
+        UNINSTALL_REG_SUBKEY,
+        OPEN_WITH_APP_SUBKEY,
+        CAPS,
+        PROG_KEY,
+        EDIT_VERB,
+    ] {
         let key_w = to_wide(key);
         let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key_w.as_ptr())) };
     }
+    notify_shell();
 }
 
 /// Creates a standard Windows `.lnk` shortcut using COM `IShellLinkW` + `IPersistFile`.
