@@ -2,14 +2,14 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*" Name="Rusty Notepad" Language="1033" Version="$(var.Version)" Manufacturer="Rusty Notepad Project" UpgradeCode="7D436D1D-C02D-4B04-8431-F05024A7025B">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Rusty Notepad is already installed." AllowSameVersionUpgrades="yes" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Rusty Notepad is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Property Id="LEGACY">
       <RegistrySearch Id="PreviousSetup" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyNotepad" Name="UninstallString" Type="raw" Win64="yes" />
     </Property>
     <Condition Message="Uninstall the previous EXE edition of Rusty Notepad before installing the MSI.">Installed OR NOT LEGACY</Condition>
-    <Icon Id="AppIcon.exe" SourceFile="$(var.Payload)\RustyNotepad.exe" />
-    <Property Id="ARPPRODUCTICON" Value="AppIcon.exe" />
+    <Icon Id="AppIcon.ico" SourceFile="release\installer\notepad.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramMenuFolder" />
       <Directory Id="DesktopFolder" />

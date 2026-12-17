@@ -10,7 +10,7 @@ Push-Location $root
 try {
     $declared = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches.Groups[1].Value
     if ($declared -ne $Version) { throw "Expected version $declared" }
-    $stage = Join-Path $PSScriptRoot ("staging\\" + [guid]::NewGuid())
+    $stage = Join-Path $PSScriptRoot ("staging\" + [guid]::NewGuid())
     $payload = Join-Path $stage 'payload'
     $dist = Join-Path $PSScriptRoot "v$Version"
     New-Item -ItemType Directory -Force -Path $payload,$dist | Out-Null
@@ -62,7 +62,7 @@ try {
         if ((Get-FileHash $tools).Hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') { throw 'Unexpected WiX archive' }
         Expand-Archive $tools $WixBin
     }
-    $license = (Get-Content LICENSE,LICENSE-MIT,LICENSE-APACHE) -join '\par '
+    $license = (@('Rusty Notepad is available under either MIT or Apache 2.0 at your option.', '') + (Get-Content LICENSE-MIT,LICENSE-APACHE)) -join '\par '
     Set-Content "$payload\license.rtf" ("{\rtf1\ansi\fs18 " + $license + "}") -Encoding ASCII
     $msi = Join-Path $dist "RustyNotepad-v$Version-x64.msi"
     & "$WixBin\candle.exe" -nologo -arch x64 "-dVersion=$Version" "-dPayload=$payload" -out "$stage\app.wixobj" release\installer\Product.wxs

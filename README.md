@@ -2,7 +2,7 @@
 
 <p align="center">
   A native Windows text editor written in Rust.<br>
-  <strong>4.15 MiB</strong> standalone executable (v1.1.0) · No extra runtime required
+  <strong>4.18 MiB</strong> standalone executable (v1.2.0) · No extra runtime required
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@
 <details>
 <summary>Install options and updates</summary>
 
-Choose the installer, portable ZIP, or standalone EXE. The portable version keeps settings beside the app in <code>data</code>.
+Choose the x64 MSI, portable ZIP, or standalone EXE. Uninstall the old EXE edition before switching to MSI. The portable version keeps settings beside the app in <code>data</code>.
 
 Builds are unsigned, so Windows SmartScreen may show a warning. Each release includes <code>SHA256SUMS.txt</code> for verification.
 
