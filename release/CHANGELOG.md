@@ -1,5 +1,11 @@
 # Changelog — Rusty Notepad
 
+## v1.2.0
+
+- Per-user WiX MSI with Windows Installer upgrades and optional signing.
+- Background loading for large command-line files, Snap Layouts hit testing, and Arabic and English accessibility notifications.
+- Windows x64 and ARM64 build and test workflow.
+
 ## v1.1.0 (2026-12-16) — Bug-Fix, Polish, Performance & UX Overhaul
 
 ### Editor, Rendering & Stability Fixes

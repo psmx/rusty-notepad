@@ -38,6 +38,7 @@ use windows::{
 };
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const TIMER_OPEN: usize = 63;
 const TIMER_BLINK: usize = 1;
 const TIMER_AUTOSCROLL: usize = 2;
 
@@ -563,6 +564,9 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
                 GetCaretBlinkTime().clamp(250, 900),
                 None,
             );
+            if !self.pending.is_empty() {
+                SetTimer(Some(h), TIMER_OPEN, 50, None);
+            }
             let mut msg = MSG::default();
             loop {
                 let result = GetMessageW(&mut msg, None, 0, 0).0;
@@ -711,7 +715,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Shell<'_, E, L
         if let Some(access) = &self.access
             && let Ok(s) = self.app.snapshot()
         {
-            access.update(s);
+            access.update(s, self.app.selection(), true, self.layout.rtl);
         }
 
         self.recompute_layout();
@@ -3402,6 +3406,21 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                 self.redraw();
                 return Some(LRESULT(1));
             }
+            WM_NCMOUSEMOVE if w.0 == HTMAXBUTTON as usize => {
+                if self.hover != HitTarget::CaptionMax {
+                    let mut track=TRACKMOUSEEVENT{cbSize:std::mem::size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_NONCLIENT|TME_LEAVE,hwndTrack:h,dwHoverTime:0};
+                    unsafe{let _=TrackMouseEvent(&mut track);}
+                    self.hover = HitTarget::CaptionMax;
+                    self.redraw();
+                }
+                // DefWindowProc owns the Windows 11 Snap flyout and maximize click.
+                return None;
+            }
+            0x02A2 /* WM_NCMOUSELEAVE */ if self.hover == HitTarget::CaptionMax => {
+                self.hover = HitTarget::None;
+                self.redraw();
+                return None;
+            }
             WM_NCHITTEST => {
                 let mut pt = POINT {
                     x: (l.0 & 0xffff) as i16 as i32,
@@ -3431,6 +3450,11 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                     if let Some(e) = edge {
                         return Some(LRESULT(e as isize));
                     }
+                }
+                if self.modal.is_none()
+                    && self.layout.hit_test(pt.x as f32, pt.y as f32) == HitTarget::CaptionMax
+                {
+                    return Some(LRESULT(HTMAXBUTTON as isize));
                 }
                 if self.modal.is_none()
                     && self.layout.hit_test(pt.x as f32, pt.y as f32) == HitTarget::CaptionDrag
@@ -3529,7 +3553,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                     )
                 });
                 if let Ok(s) = self.app.snapshot() {
-                    a.update(s);
+                    a.update(s, self.app.selection(), false, self.layout.rtl);
                 }
                 return Some(a.object(h, w, l));
             }
@@ -3627,6 +3651,22 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> Events for She
                     self.stop_autoscroll();
                 }
                 return handled;
+            }
+            WM_TIMER if w.0 == TIMER_OPEN => {
+                if self.modal.is_none() {
+                    if let Some(result) = self.app.poll_open() {
+                        match result {
+                            Ok(_) => self.refresh(),
+                            Err(e) => self.alert(e),
+                        }
+                    }
+                    if self.app.pending.is_empty() {
+                        unsafe {
+                            let _ = KillTimer(Some(h), TIMER_OPEN);
+                        }
+                    }
+                }
+                return Some(LRESULT(0));
             }
             WM_TIMER => {
                 match self.worker.poll() {

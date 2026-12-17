@@ -225,3 +225,25 @@ fn restore_draft_and_preserve_fresh_session() {
     assert!(b.metadata().unwrap().is_dirty());
     b.clear_session().unwrap();
 }
+
+#[test]
+fn delayed_open_preserves_edits_and_deduplicates() {
+    let mut a = app("en-US");
+    let d = dir();
+    let path = d.join("sample.txt");
+    fs::write(&path, "loaded").unwrap();
+    for _ in 0..2 {
+        let file = path.clone();
+        a.queue_open(path.clone(), move |engine| {
+            Some(engine.open_file(&file, None, &CancellationToken::none()))
+        });
+    }
+    a.insert_text("draft").unwrap();
+    for _ in 0..2 {
+        a.poll_open().unwrap().unwrap();
+        assert_eq!(a.tab_count(), 2);
+        assert_eq!(text(&a), "loaded");
+    }
+    assert!(a.poll_open().is_none());
+    fs::remove_dir_all(d).unwrap();
+}

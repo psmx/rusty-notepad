@@ -70,6 +70,7 @@ impl IValueProvider_Impl for EditorProvider_Impl {
 }
 pub struct Access {
     state: Shared,
+    last: std::cell::Cell<Option<(DocumentId, Revision, Selection)>>,
     provider: IRawElementProviderSimple,
 }
 impl Access {
@@ -81,11 +82,64 @@ impl Access {
             state: state.clone(),
         }
         .into();
-        Self { state, provider }
+        Self {
+            state,
+            provider,
+            last: Default::default(),
+        }
     }
-    pub fn update(&self, s: impl DocumentSnapshotReader + 'static) {
+    pub fn update(
+        &self,
+        s: impl DocumentSnapshotReader + 'static,
+        sel: Selection,
+        announce: bool,
+        rtl: bool,
+    ) {
+        let key = (s.id(), s.revision(), sel);
+        let prev = self.last.replace(Some(key));
+        if prev == Some(key) {
+            return;
+        }
+        let pos = s.byte_to_line_utf16(sel.active);
         if let Ok(mut state) = self.state.write() {
             *state = Some(Arc::new(s));
+        }
+        // Call UIA outside the lock. Only report position during navigation, never echo typed text.
+        if announce
+            && let Some((id, rev, _)) = prev
+            && unsafe { UiaClientsAreListening().as_bool() }
+        {
+            unsafe {
+                if (id, rev) != (key.0, key.1) {
+                    let _ = UiaRaiseAutomationEvent(&self.provider, UIA_Text_TextChangedEventId);
+                } else if let Some(pos) = pos {
+                    let _ = UiaRaiseAutomationEvent(
+                        &self.provider,
+                        UIA_Text_TextSelectionChangedEventId,
+                    );
+                    let line = pos.line.0 + 1;
+                    let col = pos.col.0 + 1;
+                    let selected = sel.anchor != sel.active;
+                    let text = if rtl {
+                        format!(
+                            "السطر {line}، العمود {col}{}",
+                            if selected { "، نص محدد" } else { "" }
+                        )
+                    } else {
+                        format!(
+                            "Line {line}, column {col}{}",
+                            if selected { ", text selected" } else { "" }
+                        )
+                    };
+                    let _ = UiaRaiseNotificationEvent(
+                        &self.provider,
+                        NotificationKind_Other,
+                        NotificationProcessing_MostRecent,
+                        &BSTR::from(text.as_str()),
+                        &BSTR::from("RustyNotepad.Caret"),
+                    );
+                }
+            }
         }
     }
     pub fn object(&self, h: HWND, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -108,7 +162,12 @@ mod tests {
         let m = e.create_empty(TextEncoding::Utf8, LineEndingKind::Lf);
         let a = Access::new(HWND::default(), "Editor".into());
         let v: IValueProvider = a.provider.cast().unwrap();
-        a.update(e.snapshot(m.id).unwrap());
+        a.update(
+            e.snapshot(m.id).unwrap(),
+            Selection::caret(ByteOffset(0)),
+            false,
+            false,
+        );
         unsafe {
             assert!(v.Value().unwrap().is_empty());
             assert!(v.IsReadOnly().unwrap().as_bool());

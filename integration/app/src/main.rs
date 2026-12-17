@@ -114,9 +114,33 @@ fn run_app() -> Result<(), String> {
     if args.files.is_empty() && !args.smoke_only && !args.force_new_window {
         let _ = app.restore_session(&CancellationToken::none());
     } else {
+        let mut queued = false;
         for file in &args.files {
-            if file.exists() {
-                let _ = app.open(file);
+            let Ok(path) = std::path::absolute(file) else {
+                continue;
+            };
+            let Ok(info) = path.metadata() else { continue };
+            if !args.smoke_only && (queued || info.len() >= 100 * 1024 * 1024) {
+                queued = true;
+                let mut job: Option<notepad_core::OpenJob> = None;
+                app.queue_open(path.clone(), move |engine| {
+                    if let Some(running) = job.as_ref() {
+                        if !running.is_finished() {
+                            return None;
+                        }
+                        return Some(engine.finish_open(job.take()?));
+                    }
+                    match engine.open_document_async(&path, None, CancellationToken::none(), |_| {})
+                    {
+                        Ok(started) => {
+                            job = Some(started);
+                            None
+                        }
+                        Err(e) => Some(Err(e)),
+                    }
+                });
+            } else {
+                let _ = app.open(&path);
             }
         }
     }

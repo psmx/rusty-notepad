@@ -197,6 +197,25 @@ END
     );
     fs::write(&rc_path, rc).expect("write app.rc");
 
+    // Use the Windows SDK resource format for MSVC, including native ARM64 builds.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let res = out_dir.join("app.res");
+        if let Ok(st) = Command::new("rc.exe")
+            .arg("/nologo")
+            .arg("/fo")
+            .arg(&res)
+            .arg(&rc_path)
+            .status()
+            && st.success()
+        {
+            println!("cargo:rustc-link-arg-bin=RustyNotepad={}", res.display());
+        } else {
+            println!(
+                "cargo:warning=Windows SDK rc.exe unavailable, skipping icon and version resources"
+            );
+        }
+        return;
+    }
     let status = Command::new("windres")
         .arg(&rc_path)
         .arg("-O")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic synthetic test & benchmark fixture generator for Neon Notepad.
+"""Deterministic synthetic test & benchmark fixture generator for Rusty Notepad.
 
 Generates isolated synthetic files outside the repo (default: %TEMP%\\neon-notepad-fixtures)
 so Astra 1, Astra 2, Astra 3, and Neon share identical, reproducible test data without ever
@@ -181,7 +181,7 @@ def generate(out_dir: Path, include_100mb: bool, include_1gb: bool) -> dict:
 
 def main() -> int:
     default_out = Path(tempfile.gettempdir()) / "neon-notepad-fixtures"
-    parser = argparse.ArgumentParser(description="Generate synthetic fixtures for Neon Notepad.")
+    parser = argparse.ArgumentParser(description="Generate synthetic fixtures for Rusty Notepad.")
     parser.add_argument("--out", type=Path, default=default_out, help="Target output directory (must be outside repo).")
     parser.add_argument("--skip-100mb", action="store_true", help="Skip 100 MB fixture generation.")
     parser.add_argument("--include-1gb", action="store_true", help="Also generate 1 GB stress fixture.")

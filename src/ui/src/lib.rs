@@ -66,6 +66,7 @@ pub enum CloseChoice {
 type Launcher = Box<dyn Fn(Option<&Path>) -> EditorResult<()>>;
 type LocaleLoader<L> = Box<dyn Fn(&str) -> Option<L>>;
 pub(crate) type WindowPlacement = (i32, i32, u32, u32, bool);
+type PendingOpen<E> = Box<dyn FnMut(&mut E) -> Option<EditorResult<DocumentMetadata>>>;
 pub struct UiApp<E: DocumentEngine, L: LocalizationService, S: SearchService> {
     saved_session: std::cell::RefCell<Option<SessionSnapshot>>,
     window_placement: std::cell::Cell<Option<WindowPlacement>>,
@@ -79,6 +80,7 @@ pub struct UiApp<E: DocumentEngine, L: LocalizationService, S: SearchService> {
     tabs: Vec<Tab>,
     active: usize,
     launcher: Option<Launcher>,
+    pending: std::collections::VecDeque<(PathBuf, PendingOpen<E>)>,
     recent: Vec<PathBuf>,
     closed: Vec<PathBuf>,
 }
@@ -151,6 +153,7 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
             tabs,
             active: 0,
             launcher: None,
+            pending: Default::default(),
             recent: vec![],
             closed: vec![],
         }
@@ -276,6 +279,20 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
         &self.recent
     }
 
+    /// The host starts the worker. Poll only on the UI thread, preserving argument order.
+    pub fn queue_open(
+        &mut self,
+        path: PathBuf,
+        poll: impl FnMut(&mut E) -> Option<EditorResult<DocumentMetadata>> + 'static,
+    ) {
+        self.pending.push_back((path, Box::new(poll)));
+    }
+    pub fn poll_open(&mut self) -> Option<EditorResult<DocumentId>> {
+        let (_, poll) = self.pending.front_mut()?;
+        let result = poll(&mut self.engine)?;
+        let (path, _) = self.pending.pop_front()?;
+        Some(result.and_then(|doc| self.attach_open(&path, doc)))
+    }
     pub fn open(&mut self, path: &Path) -> EditorResult<DocumentId> {
         let absolute = std::path::absolute(path).map_err(|_| error(ErrorKind::IoFailure))?;
         let path = absolute.as_path();
@@ -291,12 +308,29 @@ impl<E: DocumentEngine, L: LocalizationService, S: SearchService> UiApp<E, L, S>
                 return Ok(t.id);
             }
         }
-        let old = self.metadata()?;
-        let replace =
-            self.tabs.len() == 1 && old.path.is_none() && !old.is_dirty() && old.byte_len == 0;
         let doc = self
             .engine
             .open_file(path, None, &CancellationToken::none())?;
+        self.attach_open(path, doc)
+    }
+    fn attach_open(&mut self, path: &Path, doc: DocumentMetadata) -> EditorResult<DocumentId> {
+        // A user may have opened the same file or started typing while the worker ran.
+        for (i, t) in self.tabs.iter().enumerate() {
+            if self
+                .engine
+                .metadata(t.id)?
+                .path
+                .as_deref()
+                .is_some_and(|p| same_path(p, path))
+            {
+                self.engine.close(doc.id)?;
+                self.active = i;
+                return Ok(t.id);
+            }
+        }
+        let old = self.metadata()?;
+        let replace =
+            self.tabs.len() == 1 && old.path.is_none() && !old.is_dirty() && old.byte_len == 0;
         let mut tab = Tab::new(doc.id, self.settings.editor.paragraph_direction);
         tab.markdown = self.settings.formatting.markdown_formatting_enabled
             && path.extension().is_some_and(|ext| {

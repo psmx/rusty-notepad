@@ -1,4 +1,4 @@
-# تقرير الأداء والذاكرة المقاس (`N-07`) — Neon Notepad v0.1.0
+# تقرير الأداء والذاكرة المقاس (`N-07`) — Rusty Notepad v0.1.0
 
 - **التاريخ:** 2026-12-16
 - **الجهاز والبيئة (من `docs/baseline.md`):** Windows 11 Pro 25H2 (`10.0.26200.9974` x64)، Intel Core i5-8365U (4C/8T)، 15.82 GB RAM، SK hynix 256 GB SSD، Intel UHD Graphics 620، شاشة 1920×1080 @ 96 DPI، خطة الطاقة `Revision - Ultra Performance`.

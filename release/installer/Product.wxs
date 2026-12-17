@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Rusty Notepad" Language="1033" Version="$(var.Version)" Manufacturer="Rusty Notepad Project" UpgradeCode="7D436D1D-C02D-4B04-8431-F05024A7025B">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Rusty Notepad is already installed." AllowSameVersionUpgrades="yes" />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="LEGACY">
+      <RegistrySearch Id="PreviousSetup" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\RustyNotepad" Name="UninstallString" Type="raw" Win64="yes" />
+    </Property>
+    <Condition Message="Uninstall the previous EXE edition of Rusty Notepad before installing the MSI.">Installed OR NOT LEGACY</Condition>
+    <Icon Id="AppIcon.exe" SourceFile="$(var.Payload)\RustyNotepad.exe" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.exe" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="DesktopFolder" />
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="Programs" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="RustyNotepad">
+            <Component Id="Editor" Guid="69230A37-7A63-435D-87EC-A85E688F5A69">
+              <RegistryValue Root="HKCU" Key="Software\RustyNotepad\MSI" Name="Version" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+              <File Id="EditorExe" Source="$(var.Payload)\RustyNotepad.exe" />
+            <File Source="$(var.Payload)\LICENSE-MIT" />
+            <File Source="$(var.Payload)\LICENSE-APACHE" />
+            <File Source="$(var.Payload)\THIRD-PARTY-NOTICES.md" />
+            <File Source="$(var.Payload)\SHORTCUTS.md" />
+            <File Source="$(var.Payload)\CHANGELOG.md" />
+            <File Source="$(var.Payload)\KNOWN_ISSUES.md" />
+              <Shortcut Id="Start" Directory="ProgramMenuFolder" Name="Rusty Notepad" Target="[#EditorExe]" WorkingDirectory="INSTALLDIR" />
+              <Shortcut Id="Desktop" Directory="DesktopFolder" Name="Rusty Notepad" Target="[#EditorExe]" WorkingDirectory="INSTALLDIR" />
+              <RemoveFolder Id="RemoveApp" On="uninstall" />
+              <RemoveFolder Id="RemovePrograms" Directory="Programs" On="uninstall" />
+              <RegistryValue Root="HKCU" Key="Software\RegisteredApplications" Name="Rusty Notepad" Type="string" Value="Software\RustyNotepad\Capabilities" />
+              <RegistryValue Root="HKCU" Key="Software\RustyNotepad\Capabilities" Name="ApplicationName" Type="string" Value="Rusty Notepad" />
+              <RegistryValue Root="HKCU" Key="Software\RustyNotepad\Capabilities" Name="ApplicationDescription" Type="string" Value="Native Windows text editor" />
+              <RegistryValue Root="HKCU" Key="Software\Classes\RustyNotepad.Text" Type="string" Value="Rusty Notepad Document" />
+              <RegistryValue Root="HKCU" Key="Software\Classes\RustyNotepad.Text\shell\open\command" Type="string" Value="&quot;[#EditorExe]&quot; &quot;%1&quot;" />
+              <RegistryKey Root="HKCU" Key="Software\RustyNotepad\Capabilities\FileAssociations">
+            <RegistryValue Name=".txt" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".md" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".log" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".json" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".xml" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".yaml" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".yml" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".rs" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".c" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".cpp" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".h" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".cs" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".py" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".js" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".ts" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".html" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".css" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".java" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".sql" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".ps1" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".sh" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".ini" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".cfg" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".conf" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".csv" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".tsv" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".toml" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".bat" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".cmd" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".htm" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".jsx" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".tsx" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".env" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".tex" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".rst" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".srt" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".vtt" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".lua" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".go" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".php" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".hpp" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".properties" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".jsonl" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".markdown" Type="string" Value="RustyNotepad.Text" />
+            <RegistryValue Name=".text" Type="string" Value="RustyNotepad.Text" />
+              </RegistryKey>
+            </Component>
+            <Directory Id="Locales" Name="locales">
+              <Component Id="Catalogs" Guid="B787E880-40C7-4037-A94A-B5B0B21E036B">
+                <RegistryValue Root="HKCU" Key="Software\RustyNotepad\MSI" Name="Catalogs" Type="integer" Value="1" KeyPath="yes" />
+            <File Source="$(var.Payload)\locales\ar-SA.json" />
+            <File Source="$(var.Payload)\locales\commands.json" />
+            <File Source="$(var.Payload)\locales\en-US.json" />
+            <File Source="$(var.Payload)\locales\manifest.json" />
+            <File Source="$(var.Payload)\locales\partial.json" />
+                <RemoveFolder Id="RemoveLocales" On="uninstall" />
+              </Component>
+            </Directory>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Title="Rusty Notepad" Level="1">
+      <ComponentRef Id="Editor" />
+      <ComponentRef Id="Catalogs" />
+    </Feature>
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR" />
+    <UIRef Id="WixUI_InstallDir" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Payload)\license.rtf" />
+  </Product>
+</Wix>

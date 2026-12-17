@@ -2,7 +2,7 @@
 
 <p align="center">
   A native Windows text editor written in Rust.<br>
-  <strong>4.15 MiB</strong> in a single executable · No extra runtime required
+  <strong>4.15 MiB</strong> standalone executable (v1.1.0) · No extra runtime required
 </p>
 
 <p align="center">
@@ -42,4 +42,4 @@ cargo build --release -p notepad-app --bin RustyNotepad
 
 </details>
 
-[MIT or Apache-2.0](LICENSE)
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE)
